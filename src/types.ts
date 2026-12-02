@@ -1,5 +1,7 @@
 export type AppTab = 'robots' | 'catalog' | 'deploy';
 
+export type MediaType = 'film' | 'serie' | 'anime';
+
 export interface RuntimeConfigStatus {
   sourceConfigured: boolean;
   sourceHost: string | null;
@@ -11,6 +13,9 @@ export interface RuntimeConfigStatus {
 
 export interface CatalogStats {
   total_films: number;
+  total_films_cinema: number;
+  total_series_episodes: number;
+  total_animes_episodes: number;
   total_lecteurs: number;
   lecteurs_actifs: number;
   lecteurs_morts: number;
@@ -20,6 +25,7 @@ export interface LecteurItem {
   id: number;
   film_id: number;
   nom_serveur: string;
+  fournisseur: string;
   langue: string;
   url_iframe: string;
   statut: 'actif' | 'mort';
@@ -28,7 +34,15 @@ export interface LecteurItem {
 
 export interface FilmWithLecteurs {
   id: number;
+  media_type: MediaType;
   titre: string;
+  titre_serie: string | null;
+  saison: number | null;
+  episode: number | null;
+  code_episode: string | null;
+  annee: number | null;
+  slug: string;
+  cle_tri: string;
   tmdb_id: string | null;
   url_source: string;
   lastmod: string | null;
@@ -56,11 +70,16 @@ export interface RobotStatusSnapshot {
 }
 
 export interface SingleMovieTestResult {
+  media_type: MediaType;
   titre: string;
+  titre_serie: string | null;
+  code_episode: string | null;
+  annee: number | null;
   tmdbId: string | null;
   urlSource: string;
   lecteurs: Array<{
     nom_serveur: string;
+    fournisseur?: string;
     langue: string;
     url_iframe: string;
     statut: 'actif' | 'mort';

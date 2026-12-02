@@ -9,20 +9,39 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import type { FilmWithLecteurs } from '../types';
+import type { FilmWithLecteurs, MediaType } from '../types';
 
 interface CatalogExplorerProps {
   films: FilmWithLecteurs[];
   languages: string[];
   loading: boolean;
   search: string;
+  mediaType: string;
   langue: string;
   statut: string;
   onSearchChange: (val: string) => void;
+  onMediaTypeChange: (val: string) => void;
   onLangueChange: (val: string) => void;
   onStatutChange: (val: string) => void;
   onSeedDemo: () => Promise<void>;
   onClearAll: () => Promise<void>;
+}
+
+const MEDIA_TYPE_LABELS: Record<MediaType, string> = {
+  film: 'Film',
+  serie: 'Série',
+  anime: 'Animé',
+};
+
+function formatCanonicalMeta(film: FilmWithLecteurs): string {
+  const parts: string[] = [MEDIA_TYPE_LABELS[film.media_type] || 'Film'];
+  if (film.code_episode) {
+    parts.push(film.code_episode);
+  }
+  if (film.annee) {
+    parts.push(String(film.annee));
+  }
+  return parts.join(' · ');
 }
 
 export function CatalogExplorer({
@@ -30,9 +49,11 @@ export function CatalogExplorer({
   languages,
   loading,
   search,
+  mediaType,
   langue,
   statut,
   onSearchChange,
+  onMediaTypeChange,
   onLangueChange,
   onStatutChange,
   onSeedDemo,
@@ -57,82 +78,87 @@ export function CatalogExplorer({
   };
 
   const exportUrl = (format: 'csv' | 'json') => {
-    const params = new URLSearchParams({ format, search, langue, statut });
+    const params = new URLSearchParams({
+      format,
+      search,
+      langue,
+      statut,
+      type: mediaType,
+    });
     return `/api/catalog/export?${params.toString()}`;
   };
 
   const allFlatLinks = films.flatMap((film) =>
     film.lecteurs.map((lecteur) => ({
-      filmTitle: film.titre,
-      tmdbId: film.tmdb_id,
+      film,
       lecteur,
     })),
   );
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 border-b border-slate-200 pb-6 md:flex-row md:items-end md:justify-between">
+      <div className="flex flex-col gap-3 border-b border-slate-200 pb-6 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
             Catalogue &amp; Lecteurs Extraits
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Consultez les films indexés, parcourez tous les liens iframes détectés et exportez vos données.
+            Classement normalisé pour films, séries et animés (titre canonique, code SxxExx et tri stable).
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
             <button
               type="button"
               onClick={() => setViewMode('films')}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'films'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Par film ({films.length})
+              Fiches ({films.length})
             </button>
             <button
               type="button"
               onClick={() => setViewMode('links')}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'links'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Tous les liens ({allFlatLinks.length})
+              Liens ({allFlatLinks.length})
             </button>
           </div>
 
           <a
             href={exportUrl('csv')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Export CSV</span>
+            <span>CSV</span>
           </a>
           <a
             href={exportUrl('json')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Export JSON</span>
+            <span>JSON</span>
           </a>
           <button
             type="button"
             onClick={onSeedDemo}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Database className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Charger démo</span>
+            <span>Démo</span>
           </button>
           <button
             type="button"
             onClick={onClearAll}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap shrink-0"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Vider</span>
@@ -141,10 +167,10 @@ export function CatalogExplorer({
       </div>
 
       {/* Barre de filtrage */}
-      <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-5 md:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-5 md:grid-cols-5">
         <div className="md:col-span-2">
           <label htmlFor="catalog-search" className="block text-xs font-medium text-slate-600">
-            Rechercher (titre, TMDB ID, serveur)
+            Rechercher (titre, code S01E01, TMDB ID, serveur)
           </label>
           <div className="relative mt-1.5">
             <Search
@@ -156,10 +182,27 @@ export function CatalogExplorer({
               type="search"
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Ex : Horizons, 845210, Vidzy..."
+              placeholder="Ex : Horizons, S01E01, 845210, Vidzy..."
               className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
             />
           </div>
+        </div>
+
+        <div>
+          <label htmlFor="catalog-type" className="block text-xs font-medium text-slate-600">
+            Type de média
+          </label>
+          <select
+            id="catalog-type"
+            value={mediaType}
+            onChange={(e) => onMediaTypeChange(e.target.value)}
+            className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+          >
+            <option value="Tous">Tous</option>
+            <option value="film">Films</option>
+            <option value="serie">Séries</option>
+            <option value="anime">Animés</option>
+          </select>
         </div>
 
         <div>
@@ -209,7 +252,7 @@ export function CatalogExplorer({
         ) : films.length === 0 ? (
           <div className="p-10 text-center">
             <p className="font-display text-base font-semibold text-slate-900">
-              Aucun film ne correspond à vos critères
+              Aucune fiche ne correspond à vos critères
             </p>
             <p className="mt-1 text-sm text-slate-500">
               Lancez un robot d’extraction, modifiez les filtres ou chargez le jeu de démonstration.
@@ -227,7 +270,7 @@ export function CatalogExplorer({
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 font-medium text-slate-500">
-                  <th className="py-3 pl-5 pr-3">Film</th>
+                  <th className="py-3 pl-5 pr-3">Média &amp; Code</th>
                   <th className="py-3 px-3">Serveur</th>
                   <th className="py-3 px-3">Langue</th>
                   <th className="py-3 px-3">Lien Iframe</th>
@@ -236,15 +279,15 @@ export function CatalogExplorer({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {allFlatLinks.map(({ filmTitle, tmdbId, lecteur }) => {
+                {allFlatLinks.map(({ film, lecteur }) => {
                   const key = `flat-${lecteur.id}`;
                   const isCopied = copiedId === key;
                   return (
                     <tr key={lecteur.id} className="hover:bg-slate-50/70">
                       <td className="py-3 pl-5 pr-3">
-                        <div className="font-medium text-slate-900">{filmTitle}</div>
-                        <div className="font-mono text-[11px] text-slate-500">
-                          TMDB: {tmdbId || '—'}
+                        <div className="font-medium text-slate-900">{film.titre}</div>
+                        <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500">
+                          {formatCanonicalMeta(film)} · TMDB: {film.tmdb_id || '—'}
                         </div>
                       </td>
                       <td className="py-3 px-3 font-medium text-slate-800">
@@ -301,7 +344,8 @@ export function CatalogExplorer({
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
-                  <th className="py-3 pl-5 pr-3">Film</th>
+                  <th className="py-3 pl-5 pr-3">Titre normalisé &amp; Slug</th>
+                  <th className="py-3 px-3">Classement</th>
                   <th className="py-3 px-3">TMDB ID</th>
                   <th className="py-3 px-3">Lecteurs</th>
                   <th className="py-3 px-3">Dernière maj</th>
@@ -359,13 +403,16 @@ function FragmentRow({
         <td className="py-3.5 pl-5 pr-3">
           <div className="font-medium text-slate-900">{film.titre}</div>
           <div className="mt-0.5 max-w-md truncate font-mono text-xs text-slate-500">
-            {film.url_source}
+            {film.slug} · {film.url_source}
           </div>
+        </td>
+        <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+          {formatCanonicalMeta(film)}
         </td>
         <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700">
           {film.tmdb_id || '—'}
         </td>
-        <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700">
+        <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
           <span>{film.lecteurs.length} total</span>
           <span className="mx-1.5 text-slate-300">/</span>
           <span className="text-emerald-700">{activeCount} actif(s)</span>
@@ -403,14 +450,15 @@ function FragmentRow({
 
       {isExpanded && (
         <tr className="bg-slate-50/80">
-          <td colSpan={5} className="px-6 py-4">
+          <td colSpan={6} className="px-6 py-4">
             {film.lecteurs.length === 0 ? (
-              <p className="text-xs text-slate-500">Aucun lecteur enregistré pour ce film.</p>
+              <p className="text-xs text-slate-500">Aucun lecteur enregistré pour cette fiche.</p>
             ) : (
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 text-slate-500">
                     <th className="py-2 pr-4 font-medium">Serveur</th>
+                    <th className="py-2 pr-4 font-medium">Fournisseur</th>
                     <th className="py-2 pr-4 font-medium">Langue</th>
                     <th className="py-2 pr-4 font-medium">URL Iframe</th>
                     <th className="py-2 pr-4 font-medium">Statut</th>
@@ -425,6 +473,7 @@ function FragmentRow({
                     return (
                       <tr key={l.id}>
                         <td className="py-2 pr-4 font-medium text-slate-800">{l.nom_serveur}</td>
+                        <td className="py-2 pr-4 text-slate-700">{l.fournisseur}</td>
                         <td className="py-2 pr-4 font-mono text-slate-700">{l.langue}</td>
                         <td className="max-w-sm truncate py-2 pr-4 font-mono text-slate-600">
                           <a

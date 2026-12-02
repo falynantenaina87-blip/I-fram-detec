@@ -57,8 +57,9 @@ async function startServer(): Promise<void> {
     const search = typeof req.query.search === 'string' ? req.query.search : '';
     const langue = typeof req.query.langue === 'string' ? req.query.langue : 'Toutes';
     const statut = typeof req.query.statut === 'string' ? req.query.statut : 'Tous';
+    const mediaType = typeof req.query.type === 'string' ? req.query.type : 'Tous';
 
-    const films = storage.queryCatalog({ search, langue, statut });
+    const films = storage.queryCatalog({ search, langue, statut, mediaType });
     res.json({
       films,
       stats: storage.getStats(),
@@ -71,8 +72,9 @@ async function startServer(): Promise<void> {
     const search = typeof req.query.search === 'string' ? req.query.search : '';
     const langue = typeof req.query.langue === 'string' ? req.query.langue : 'Toutes';
     const statut = typeof req.query.statut === 'string' ? req.query.statut : 'Tous';
+    const mediaType = typeof req.query.type === 'string' ? req.query.type : 'Tous';
 
-    const rows = storage.queryJoinedRows({ search, langue, statut });
+    const rows = storage.queryJoinedRows({ search, langue, statut, mediaType });
 
     if (format === 'json') {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -83,12 +85,21 @@ async function startServer(): Promise<void> {
 
     const headers = [
       'film_id',
+      'media_type',
       'titre',
+      'titre_serie',
+      'saison',
+      'episode',
+      'code_episode',
+      'annee',
+      'slug',
+      'cle_tri',
       'tmdb_id',
       'url_source',
       'lastmod',
       'date_ajout',
       'nom_serveur',
+      'fournisseur',
       'langue',
       'url_iframe',
       'statut',

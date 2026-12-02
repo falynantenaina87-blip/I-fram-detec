@@ -143,9 +143,13 @@ export function RobotsWorkspace({
       <section aria-label="Indicateurs de la base">
         <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
           <div className="rounded-xl border border-slate-200 bg-white p-5">
-            <p className="text-xs font-medium text-slate-500">Films indexés</p>
+            <p className="text-xs font-medium text-slate-500">Fiches indexées</p>
             <p className="mt-2 font-mono text-3xl font-semibold tabular-nums text-slate-900">
               {stats.total_films}
+            </p>
+            <p className="mt-1 truncate font-mono text-[11px] tabular-nums text-slate-500">
+              {stats.total_films_cinema} films · {stats.total_series_episodes} séries ·{' '}
+              {stats.total_animes_episodes} animés
             </p>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-5">
@@ -183,8 +187,8 @@ export function RobotsWorkspace({
               </div>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">
                 Explore <code className="font-mono text-xs text-slate-800">/sitemap_index.xml</code>,
-                filtre les index <code className="font-mono text-xs text-slate-800">movies-sitemap</code> et
-                détecte les fiches modifiées via <code className="font-mono text-xs text-slate-800">&lt;lastmod&gt;</code>.
+                indexe films, séries, animés et épisodes, et détecte les fiches modifiées via{' '}
+                <code className="font-mono text-xs text-slate-800">&lt;lastmod&gt;</code>.
               </p>
 
               <dl className="mt-5 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 text-xs">

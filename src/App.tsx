@@ -14,6 +14,9 @@ import type {
 
 const INITIAL_STATS: CatalogStats = {
   total_films: 0,
+  total_films_cinema: 0,
+  total_series_episodes: 0,
+  total_animes_episodes: 0,
   total_lecteurs: 0,
   lecteurs_actifs: 0,
   lecteurs_morts: 0,
@@ -58,6 +61,7 @@ export default function App() {
   const [catalogLoading, setCatalogLoading] = useState(false);
 
   const [search, setSearch] = useState('');
+  const [mediaType, setMediaType] = useState('Tous');
   const [langue, setLangue] = useState('Toutes');
   const [statut, setStatut] = useState('Tous');
 
@@ -89,7 +93,7 @@ export default function App() {
   const fetchCatalog = useCallback(async () => {
     setCatalogLoading(true);
     try {
-      const params = new URLSearchParams({ search, langue, statut });
+      const params = new URLSearchParams({ search, langue, statut, type: mediaType });
       const res = await fetch(`/api/catalog?${params.toString()}`);
       if (res.ok) {
         const data = (await res.json()) as {
@@ -104,7 +108,7 @@ export default function App() {
     } finally {
       setCatalogLoading(false);
     }
-  }, [search, langue, statut]);
+  }, [search, langue, statut, mediaType]);
 
   useEffect(() => {
     void fetchConfigAndRobotStatus();
@@ -316,9 +320,11 @@ export default function App() {
             languages={languages}
             loading={catalogLoading}
             search={search}
+            mediaType={mediaType}
             langue={langue}
             statut={statut}
             onSearchChange={setSearch}
+            onMediaTypeChange={setMediaType}
             onLangueChange={setLangue}
             onStatutChange={setStatut}
             onSeedDemo={handleSeedDemo}

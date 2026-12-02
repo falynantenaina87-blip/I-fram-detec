@@ -1,5 +1,7 @@
 import * as cheerio from 'cheerio';
 
+export type MediaType = 'film' | 'serie' | 'anime';
+
 export interface SitemapEntry {
   url: string;
   lastmod: string | null;
@@ -8,6 +10,24 @@ export interface SitemapEntry {
 export interface DeadLinkResult {
   statut: 'actif' | 'mort';
   detail: string;
+}
+
+export interface NormalizedMediaMetadata {
+  media_type: MediaType;
+  titre: string;
+  titre_serie: string | null;
+  saison: number | null;
+  episode: number | null;
+  code_episode: string | null;
+  annee: number | null;
+  slug: string;
+  cle_tri: string;
+}
+
+export interface NormalizedPlayerInfo {
+  nom_serveur: string;
+  fournisseur: string;
+  langue: string;
 }
 
 const DEAD_SIGNATURES = [
@@ -20,7 +40,32 @@ const DEAD_SIGNATURES = [
   'file not found',
 ];
 
-const LANG_REGEX = /\b(VOSTFR|VFQ|VFF|VF|VO|MULTI|SUBFRENCH|FRENCH)\b/i;
+const LANG_REGEX = /\b(VOSTFR|SUBFRENCH|VOST|TRUEFRENCH|FRENCH|VFQ|VFF|VF|MULTI|VO)\b/i;
+
+const SITEMAP_ALLOW_TOKENS = [
+  'movies-sitemap',
+  'movie-sitemap',
+  'films-sitemap',
+  'film-sitemap',
+  'series-sitemap',
+  'serie-sitemap',
+  'shows-sitemap',
+  'tv-sitemap',
+  'animes-sitemap',
+  'anime-sitemap',
+  'episodes-sitemap',
+  'episode-sitemap',
+];
+
+const SITEMAP_DENY_TOKENS = [
+  'page-sitemap',
+  'category-sitemap',
+  'post_tag-sitemap',
+  'author-sitemap',
+  'genre-sitemap',
+  'actor-sitemap',
+  'director-sitemap',
+];
 
 export function normalizeBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
@@ -48,7 +93,6 @@ export function isPrivateOrReservedHostname(hostname: string): boolean {
     return true;
   }
 
-  // IPv4 private / link-local / loopback ranges
   const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
     const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
@@ -60,7 +104,6 @@ export function isPrivateOrReservedHostname(hostname: string): boolean {
     if (a === 192 && b === 168) return true;
   }
 
-  // IPv6 ULA / link-local
   if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
     return true;
   }
@@ -104,7 +147,9 @@ export function parseSitemapIndex(xmlText: string): string[] {
   $('sitemap > loc, sitemap loc').each((_, el) => {
     const loc = $(el).text().trim();
     if (!loc || seen.has(loc)) return;
-    if (loc.toLowerCase().includes('movies-sitemap')) {
+    const lower = loc.toLowerCase();
+    if (SITEMAP_DENY_TOKENS.some((deny) => lower.includes(deny))) return;
+    if (SITEMAP_ALLOW_TOKENS.some((allow) => lower.includes(allow))) {
       seen.add(loc);
       results.push(loc);
     }
@@ -132,9 +177,17 @@ export function parseMovieSitemap(xmlText: string): SitemapEntry[] {
   return entries;
 }
 
+export function normalizeLanguage(rawText: string): string {
+  const match = (rawText || '').match(LANG_REGEX);
+  if (!match) return 'Inconnue';
+  const token = match[1].toUpperCase();
+  if (token === 'FRENCH' || token === 'TRUEFRENCH') return 'VF';
+  if (token === 'SUBFRENCH' || token === 'VOST') return 'VOSTFR';
+  return token;
+}
+
 export function detectLanguage(text: string): string {
-  const match = (text || '').match(LANG_REGEX);
-  return match ? match[1].toUpperCase() : 'Inconnue';
+  return normalizeLanguage(text);
 }
 
 export function extractTmdbIdFromUrl(rawUrl: string): string | null {
@@ -146,6 +199,313 @@ export function extractTmdbIdFromUrl(rawUrl: string): string | null {
     const match = rawUrl.match(/[?&]tmdb=([^&#]+)/i);
     return match ? decodeURIComponent(match[1]) : null;
   }
+}
+
+export function extractResolveParamsFromUrl(rawUrl: string): {
+  tmdbId: string | null;
+  mediaHint: MediaType | null;
+  year: number | null;
+} {
+  try {
+    const parsed = new URL(rawUrl, 'https://placeholder.local');
+    const tmdb = parsed.searchParams.get('tmdb')?.trim() || null;
+    const typeRaw = (parsed.searchParams.get('type') || '').trim().toLowerCase();
+    const yearRaw = (parsed.searchParams.get('year') || '').trim();
+    const yearNum = /^\d{4}$/.test(yearRaw) ? Number(yearRaw) : null;
+    const validYear = yearNum && yearNum >= 1900 && yearNum <= 2100 ? yearNum : null;
+
+    let mediaHint: MediaType | null = null;
+    if (typeRaw.includes('anime')) mediaHint = 'anime';
+    else if (typeRaw === 'tv' || typeRaw === 'serie' || typeRaw === 'series' || typeRaw === 'show' || typeRaw === 'episode') {
+      mediaHint = 'serie';
+    } else if (typeRaw === 'movie' || typeRaw === 'film') {
+      mediaHint = 'film';
+    }
+
+    return { tmdbId: tmdb, mediaHint, year: validYear };
+  } catch {
+    return { tmdbId: extractTmdbIdFromUrl(rawUrl), mediaHint: null, year: null };
+  }
+}
+
+export function toCanonicalSlug(input: string): string {
+  const ascii = (input || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return ascii || 'media';
+}
+
+export function formatEpisodeCode(saison: number | null, episode: number | null): string | null {
+  if (saison == null && episode == null) return null;
+  const s = String(Math.max(0, saison ?? 1)).padStart(2, '0');
+  const e = String(Math.max(0, episode ?? 1)).padStart(2, '0');
+  return `S${s}E${e}`;
+}
+
+function cleanRawTitleBase(rawTitle: string): string {
+  let title = (rawTitle || '').replace(/\s+/g, ' ').trim();
+  // Retirer préfixes SEO courants ("Regarder ... en streaming")
+  title = title.replace(/^regarder\s+/i, '');
+  // Retirer suffixes de site ("| SiteName", "— SiteName", "- Streaming VF gratuit")
+  title = title.replace(/\s+\|\s+[^|]+$/, '');
+  title = title.replace(
+    /\s+[-–—]\s*(?:streaming|vf|vostfr|hd|gratuit|coflix|voirfilm|episode|saison\s+\d+).*$/i,
+    '',
+  );
+  // Retirer mentions entre crochets ou parenthèses de langue/qualité
+  title = title.replace(
+    /[\[(]\s*(?:VF|VFF|VFQ|VOSTFR|VOST|VO|MULTI|FRENCH|TRUEFRENCH|SUBFRENCH|HD|1080P|720P|4K)\s*[\])]/gi,
+    '',
+  );
+  title = title.replace(/\s+(?:en\s+streaming|streaming\s+(?:vf|vostfr|complet|gratuit))$/i, '');
+  return title.replace(/\s+/g, ' ').trim();
+}
+
+export function classifyAndNormalizeMedia(params: {
+  rawTitle: string;
+  url: string;
+  mediaHint?: MediaType | null;
+  yearHint?: number | null;
+}): NormalizedMediaMetadata {
+  const urlLower = (params.url || '').toLowerCase();
+  const titleNorm = cleanRawTitleBase(params.rawTitle || '');
+
+  // 1. Détection saison / épisode depuis le titre puis l'URL
+  let saison: number | null = null;
+  let episode: number | null = null;
+
+  const titleSxEy = titleNorm.match(
+    /(?:^|[\s\-–—:|])S(\d{1,2})\s*(?:[-·\s]*E|[·\s]*[ÉE]p\.?\s*|x)(\d{1,3})\b/i,
+  );
+  const title1x8 = titleNorm.match(/(?:^|[\s\-–—:|])(\d{1,2})x(\d{1,3})\b/i);
+  const titleSaisonEp = titleNorm.match(
+    /\bsaison\s*(\d{1,2})\s*[-·,/\s]*[ée]pisode\s*(\d{1,3})\b/i,
+  );
+  const titleEpOnly = titleNorm.match(/\b[ée]pisode\s*(\d{1,3})\b/i);
+
+  if (titleSxEy) {
+    saison = Number(titleSxEy[1]);
+    episode = Number(titleSxEy[2]);
+  } else if (title1x8) {
+    saison = Number(title1x8[1]);
+    episode = Number(title1x8[2]);
+  } else if (titleSaisonEp) {
+    saison = Number(titleSaisonEp[1]);
+    episode = Number(titleSaisonEp[2]);
+  } else if (titleEpOnly) {
+    saison = 1;
+    episode = Number(titleEpOnly[1]);
+  } else {
+    const urlSxEy = urlLower.match(/[-_/]s(\d{1,2})e(\d{1,3})(?:[-_/]|$)/i);
+    const urlSaisonEp = urlLower.match(/saison-(\d{1,2})[-_/]episode-(\d{1,3})/i);
+    const urlEpOnly = urlLower.match(/[-_/]episode-(\d{1,3})(?:[-_/]|$)/i);
+    if (urlSxEy) {
+      saison = Number(urlSxEy[1]);
+      episode = Number(urlSxEy[2]);
+    } else if (urlSaisonEp) {
+      saison = Number(urlSaisonEp[1]);
+      episode = Number(urlSaisonEp[2]);
+    } else if (urlEpOnly) {
+      saison = 1;
+      episode = Number(urlEpOnly[1]);
+    }
+  }
+
+  // 2. Détection année
+  let annee: number | null = params.yearHint ?? null;
+  if (annee == null) {
+    const yearMatch = titleNorm.match(/\((\d{4})\)|\b((?:19|20)\d{2})\b/);
+    if (yearMatch) {
+      const candidate = Number(yearMatch[1] || yearMatch[2]);
+      if (candidate >= 1900 && candidate <= 2100) {
+        annee = candidate;
+      }
+    }
+  }
+
+  // 3. Détection type (anime | serie | film)
+  let media_type: MediaType;
+  if (
+    urlLower.includes('/anime/') ||
+    urlLower.includes('/animes/') ||
+    urlLower.includes('/animation-japonaise/') ||
+    /\banim[ée]\b/i.test(params.rawTitle || '') ||
+    params.mediaHint === 'anime'
+  ) {
+    media_type = 'anime';
+  } else if (
+    saison !== null ||
+    episode !== null ||
+    urlLower.includes('/serie/') ||
+    urlLower.includes('/series/') ||
+    urlLower.includes('/episode/') ||
+    urlLower.includes('/episodes/') ||
+    urlLower.includes('/tv/') ||
+    urlLower.includes('/show/') ||
+    params.mediaHint === 'serie'
+  ) {
+    media_type = 'serie';
+  } else {
+    media_type = 'film';
+  }
+
+  // 4. Nettoyage du titre de base (sans SxxExx, sans année, sans séparateurs pendants)
+  let baseTitle = titleNorm
+    .replace(/(?:[-–—:|·\s]*)\bS\d{1,2}\s*(?:[-·\s]*E|[·\s]*[ÉE]p\.?\s*|x)\d{1,3}\b.*$/i, '')
+    .replace(/(?:[-–—:|·\s]*)\b\d{1,2}x\d{1,3}\b.*$/i, '')
+    .replace(/(?:[-–—:|·\s]*)\bsaison\s*\d{1,2}\b.*$/i, '')
+    .replace(/(?:[-–—:|·\s]*)\b[ée]pisode\s*\d{1,3}\b.*$/i, '')
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, '')
+    .replace(/[-–—:|·\s]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!baseTitle) {
+    try {
+      const parsedUrl = new URL(params.url);
+      const lastSeg = parsedUrl.pathname.split('/').filter(Boolean).pop() || 'media';
+      baseTitle = lastSeg
+        .replace(/[-_]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+        .trim();
+    } catch {
+      baseTitle = 'Média sans titre';
+    }
+  }
+
+  const code_episode = formatEpisodeCode(saison, episode);
+  const titre_serie = media_type === 'film' ? null : baseTitle;
+  const titre =
+    media_type === 'film'
+      ? baseTitle
+      : code_episode
+        ? `${baseTitle} — ${code_episode}`
+        : baseTitle;
+
+  const baseSlug = toCanonicalSlug(baseTitle);
+  const slug =
+    media_type === 'film'
+      ? annee
+        ? `${baseSlug}-${annee}`
+        : baseSlug
+      : code_episode
+        ? `${baseSlug}-${code_episode.toLowerCase()}`
+        : baseSlug;
+
+  const typeRank = media_type === 'film' ? '1_film' : media_type === 'serie' ? '2_serie' : '3_anime';
+  const sPad = String(saison ?? 0).padStart(3, '0');
+  const ePad = String(episode ?? 0).padStart(3, '0');
+  const yPad = String(annee ?? 0).padStart(4, '0');
+  const cle_tri = `${typeRank}|${baseSlug}|${sPad}|${ePad}|${yPad}`;
+
+  return {
+    media_type,
+    titre,
+    titre_serie,
+    saison,
+    episode,
+    code_episode,
+    annee,
+    slug,
+    cle_tri,
+  };
+}
+
+function inferProviderFromUrl(urlIframe: string): string {
+  try {
+    const host = new URL(urlIframe).hostname.toLowerCase().replace(/^www\./, '');
+    const parts = host.split('.').filter(Boolean);
+    const core =
+      parts.length >= 2 && /^(cdn\d*|player\d*|embed\d*|play|stream|s\d+)$/i.test(parts[0])
+        ? parts[1]
+        : parts[0] || host;
+    return core.charAt(0).toUpperCase() + core.slice(1);
+  } catch {
+    return 'Iframe';
+  }
+}
+
+export function normalizePlayerInfo(params: {
+  rawServerLabel: string;
+  rawItemLabel?: string;
+  urlIframe: string;
+}): NormalizedPlayerInfo {
+  const combinedRaw = `${params.rawServerLabel || ''} ${params.rawItemLabel || ''}`
+    .replace(/\s+/g, ' ')
+    .trim();
+  const langue = normalizeLanguage(combinedRaw);
+
+  // Nettoyer le nom de serveur (retirer les compteurs UI collés, ex: "Serveur 1 3" -> "Serveur 1")
+  const cleanedServer = (params.rawServerLabel || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let serverPrefix = 'Serveur';
+  const srvMatch = cleanedServer.match(/\b(serveur|lecteur)\s*(\d{1,2})\b/i);
+  if (srvMatch) {
+    serverPrefix = `Serveur ${Number(srvMatch[2])}`;
+  } else if (/api\s*resolve/i.test(cleanedServer)) {
+    serverPrefix = 'API Resolve';
+  }
+
+  // Extraire le nom du fournisseur depuis rawItemLabel (ou rawServerLabel après tiret), sinon depuis le host
+  let rawProvider = (params.rawItemLabel || '').replace(/\s+/g, ' ').trim();
+  if (!rawProvider && cleanedServer.includes('-')) {
+    rawProvider = cleanedServer.split('-').slice(1).join(' ').trim();
+  }
+  rawProvider = rawProvider
+    .replace(LANG_REGEX, '')
+    .replace(/\b(serveur|lecteur)\s*\d*\b/gi, '')
+    .replace(/\bdirect\b/gi, '')
+    .replace(/[-·|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const fournisseur = rawProvider
+    ? rawProvider
+        .split(' ')
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ')
+    : inferProviderFromUrl(params.urlIframe);
+
+  const nom_serveur = `${serverPrefix} · ${fournisseur}`;
+  return {
+    nom_serveur,
+    fournisseur,
+    langue,
+  };
+}
+
+const LANG_PRIORITY: Record<string, number> = {
+  VF: 0,
+  MULTI: 1,
+  VFF: 2,
+  VFQ: 3,
+  VOSTFR: 4,
+  VO: 5,
+  Inconnue: 6,
+};
+
+export function sortLecteursDeterministically<
+  T extends { statut: 'actif' | 'mort'; langue: string; nom_serveur: string; url_iframe: string },
+>(lecteurs: T[]): T[] {
+  return [...lecteurs].sort((a, b) => {
+    const statusRankA = a.statut === 'actif' ? 0 : 1;
+    const statusRankB = b.statut === 'actif' ? 0 : 1;
+    if (statusRankA !== statusRankB) return statusRankA - statusRankB;
+
+    const langRankA = LANG_PRIORITY[a.langue] ?? 99;
+    const langRankB = LANG_PRIORITY[b.langue] ?? 99;
+    if (langRankA !== langRankB) return langRankA - langRankB;
+
+    const srvCmp = a.nom_serveur.localeCompare(b.nom_serveur, 'fr', { numeric: true });
+    if (srvCmp !== 0) return srvCmp;
+
+    return a.url_iframe.localeCompare(b.url_iframe);
+  });
 }
 
 export function extractIframeFromPayload(payload: unknown): string | null {
@@ -222,7 +582,6 @@ export function parseCookiesForOrigin(
 
   const originUrl = normalizeBaseUrl(targetOrigin);
 
-  // Support d'un export JSON (ex: Cookie-Editor / EditThisCookie)
   if (cleaned.startsWith('[')) {
     try {
       const parsed = JSON.parse(cleaned) as Array<Record<string, unknown>>;
@@ -286,4 +645,3 @@ export function isContainerIframeUrl(rawUrl: string): boolean {
   const lower = (rawUrl || '').toLowerCase();
   return lower.includes('/embed.php') || lower.includes('/video.php');
 }
-

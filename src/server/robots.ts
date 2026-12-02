@@ -4,18 +4,21 @@ import * as cheerio from 'cheerio';
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright-core';
 import type { MovieStorage, PlayerUpsertInput } from './db.ts';
 import {
-  detectLanguage,
+  classifyAndNormalizeMedia,
   evaluateDeadLinkResponse,
   extractIframeFromPayload,
-  extractTmdbIdFromUrl,
+  extractResolveParamsFromUrl,
   isContainerIframeUrl,
   isIgnoredIframeUrl,
   normalizeBaseUrl,
+  normalizePlayerInfo,
   parseCookiesForOrigin,
   parseMovieSitemap,
   parseSitemapIndex,
   sanitizeServerCookie,
+  sortLecteursDeterministically,
   validatePublicHttpUrl,
+  type MediaType,
   type SitemapEntry,
 } from './parser.ts';
 
@@ -62,7 +65,11 @@ export interface RobotStatusSnapshot {
 }
 
 export interface SingleMovieResult {
+  media_type: MediaType;
   titre: string;
+  titre_serie: string | null;
+  code_episode: string | null;
+  annee: number | null;
   tmdbId: string | null;
   urlSource: string;
   lecteurs: Array<PlayerUpsertInput & { detail: string }>;
@@ -338,7 +345,7 @@ export class RobotOrchestrator {
       this.status = 'completed';
       this.activeRobot = 'idle';
       this.currentUrl = '';
-      this.addLog(`Découverte terminée : ${allEntries.length} films recensés.`);
+      this.addLog(`Découverte terminée : ${allEntries.length} fiches (films/séries/animés) recensées.`);
       return this.getStatusSnapshot().sitemapSummary;
     } catch (err) {
       this.status = 'error';
@@ -355,7 +362,15 @@ export class RobotOrchestrator {
     movieUrl: string,
     verifyDeadLinks: boolean,
   ): Promise<{
+    mediaType: MediaType;
     titre: string;
+    titreSerie: string | null;
+    saison: number | null;
+    episode: number | null;
+    codeEpisode: string | null;
+    annee: number | null;
+    slug: string;
+    cleTri: string;
     tmdbId: string | null;
     lecteurs: Array<PlayerUpsertInput & { detail: string }>;
   }> {
@@ -365,16 +380,24 @@ export class RobotOrchestrator {
     }
     const html = await resp.text();
     const $ = cheerio.load(html);
-    const titre =
+    const rawTitre =
       $('h1').first().text().trim() ||
       $('meta[property="og:title"]').attr('content')?.trim() ||
       $('title').first().text().trim() ||
-      'Film sans titre';
+      'Média sans titre';
 
     const tmdbMatch = html.match(/tmdb\s*[=:]\s*["']?(\d{2,10})/i);
     const pidMatch = html.match(/(?:pid|post_id)\s*[=:]\s*["']?(\d{1,10})/i);
+    const yearMatch = html.match(/year\s*[=:]\s*["']?((?:19|20)\d{2})/i);
     const tmdbId = tmdbMatch?.[1] || null;
     const pid = pidMatch?.[1] || null;
+    const yearHint = yearMatch ? Number(yearMatch[1]) : null;
+
+    const preNorm = classifyAndNormalizeMedia({
+      rawTitle: rawTitre,
+      url: movieUrl,
+      yearHint,
+    });
 
     const lecteursMap = new Map<string, PlayerUpsertInput & { detail: string }>();
 
@@ -383,10 +406,15 @@ export class RobotOrchestrator {
       const rawSrc = ($(el).attr('src') || $(el).attr('data-src') || '').trim();
       if (!rawSrc || rawSrc.startsWith('about:')) return;
       const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
-      if (src.startsWith('http') && !lecteursMap.has(src)) {
+      if (src.startsWith('http') && !isIgnoredIframeUrl(src) && !lecteursMap.has(src)) {
+        const playerInfo = normalizePlayerInfo({
+          rawServerLabel: 'Serveur DOM',
+          urlIframe: src,
+        });
         lecteursMap.set(src, {
-          nom_serveur: 'Lecteur DOM',
-          langue: 'Inconnue',
+          nom_serveur: playerInfo.nom_serveur,
+          fournisseur: playerInfo.fournisseur,
+          langue: playerInfo.langue,
           url_iframe: src,
           statut: 'actif',
           detail: 'HTML initial',
@@ -397,7 +425,8 @@ export class RobotOrchestrator {
     // Tentative d'appel direct /wp-json/coflix/v1/resolve si TMDB/PID détectés
     if (tmdbId) {
       const origin = new URL(movieUrl).origin;
-      const resolveUrl = `${origin}/wp-json/coflix/v1/resolve?tmdb=${encodeURIComponent(tmdbId)}&type=movie${
+      const resolveType = preNorm.media_type === 'film' ? 'movie' : 'tv';
+      const resolveUrl = `${origin}/wp-json/coflix/v1/resolve?tmdb=${encodeURIComponent(tmdbId)}&type=${resolveType}${
         pid ? `&pid=${encodeURIComponent(pid)}` : ''
       }`;
       try {
@@ -425,11 +454,18 @@ export class RobotOrchestrator {
               }
             }
 
-            if (finalUrl && !lecteursMap.has(finalUrl)) {
-              const label = String(item.label || item.name || item.server || `Serveur ${idx + 1}`);
+            if (finalUrl && !isIgnoredIframeUrl(finalUrl) && !lecteursMap.has(finalUrl)) {
+              const rawServer = String(item.server || `Serveur ${idx + 1}`);
+              const rawItem = String(item.label || item.name || item.lang || '');
+              const playerInfo = normalizePlayerInfo({
+                rawServerLabel: rawServer,
+                rawItemLabel: rawItem,
+                urlIframe: finalUrl,
+              });
               lecteursMap.set(finalUrl, {
-                nom_serveur: label,
-                langue: detectLanguage(`${label} ${String(item.lang || '')}`),
+                nom_serveur: playerInfo.nom_serveur,
+                fournisseur: playerInfo.fournisseur,
+                langue: playerInfo.langue,
                 url_iframe: finalUrl,
                 statut: 'actif',
                 detail: 'API resolve/play',
@@ -442,7 +478,7 @@ export class RobotOrchestrator {
       }
     }
 
-    const lecteurs = Array.from(lecteursMap.values());
+    const lecteurs = sortLecteursDeterministically(Array.from(lecteursMap.values()));
     if (verifyDeadLinks) {
       for (const l of lecteurs) {
         const res = await this.checkDeadLink(l.url_iframe, movieUrl);
@@ -451,7 +487,19 @@ export class RobotOrchestrator {
       }
     }
 
-    return { titre, tmdbId, lecteurs };
+    return {
+      mediaType: preNorm.media_type,
+      titre: preNorm.titre,
+      titreSerie: preNorm.titre_serie,
+      saison: preNorm.saison,
+      episode: preNorm.episode,
+      codeEpisode: preNorm.code_episode,
+      annee: preNorm.annee,
+      slug: preNorm.slug,
+      cleTri: preNorm.cle_tri,
+      tmdbId,
+      lecteurs: sortLecteursDeterministically(lecteurs),
+    };
   }
 
   private async extractMovieWithPlaywrightContext(
@@ -459,7 +507,15 @@ export class RobotOrchestrator {
     movieUrl: string,
     verifyDeadLinks: boolean,
   ): Promise<{
+    mediaType: MediaType;
     titre: string;
+    titreSerie: string | null;
+    saison: number | null;
+    episode: number | null;
+    codeEpisode: string | null;
+    annee: number | null;
+    slug: string;
+    cleTri: string;
     tmdbId: string | null;
     lecteurs: Array<PlayerUpsertInput & { detail: string }>;
   }> {
@@ -473,6 +529,8 @@ export class RobotOrchestrator {
     context.on('page', closePopup);
 
     let tmdbId: string | null = null;
+    let resolveMediaHint: MediaType | null = null;
+    let resolveYearHint: number | null = null;
     let resolvePayload: unknown = null;
     const latestPlayUrls: string[] = [];
     const networkDeadUrls = new Set<string>();
@@ -482,8 +540,10 @@ export class RobotOrchestrator {
       const respUrl = resp.url();
       try {
         if (respUrl.includes('/wp-json/coflix/v1/resolve')) {
-          const parsedTmdb = extractTmdbIdFromUrl(respUrl);
-          if (parsedTmdb) tmdbId = parsedTmdb;
+          const parsedParams = extractResolveParamsFromUrl(respUrl);
+          if (parsedParams.tmdbId) tmdbId = parsedParams.tmdbId;
+          if (parsedParams.mediaHint) resolveMediaHint = parsedParams.mediaHint;
+          if (parsedParams.year) resolveYearHint = parsedParams.year;
           if (resp.status() === 200) {
             resolvePayload = await resp.json().catch(() => null);
           }
@@ -532,16 +592,23 @@ export class RobotOrchestrator {
         .catch(() => undefined);
       await page.waitForTimeout(1500);
 
-      const titre = await page
+      const rawTitre = await page
         .evaluate(() => {
           const h1 = document.querySelector('h1')?.textContent?.trim();
           const og = document
             .querySelector('meta[property="og:title"]')
             ?.getAttribute('content')
             ?.trim();
-          return h1 || og || document.title.trim() || 'Film sans titre';
+          return h1 || og || document.title.trim() || 'Média sans titre';
         })
-        .catch(() => 'Film sans titre');
+        .catch(() => 'Média sans titre');
+
+      const norm = classifyAndNormalizeMedia({
+        rawTitle: rawTitre,
+        url: movieUrl,
+        mediaHint: resolveMediaHint,
+        yearHint: resolveYearHint,
+      });
 
       const readAllFrameIframes = async (): Promise<string[]> => {
         const collected: string[] = [];
@@ -590,10 +657,15 @@ export class RobotOrchestrator {
 
       const registerCapturedUrl = async (
         capturedUrl: string | null,
-        serverName: string,
-        langue: string,
+        rawServerLabel: string,
+        rawItemLabel?: string,
       ): Promise<void> => {
         if (!capturedUrl || isIgnoredIframeUrl(capturedUrl) || lecteursMap.has(capturedUrl)) return;
+        const playerInfo = normalizePlayerInfo({
+          rawServerLabel,
+          rawItemLabel,
+          urlIframe: capturedUrl,
+        });
         let statut: 'actif' | 'mort' = networkDeadUrls.has(capturedUrl) ? 'mort' : 'actif';
         let detail = statut === 'mort' ? 'HTTP 404/410 réseau' : 'OK';
         if (statut === 'actif' && verifyDeadLinks) {
@@ -602,8 +674,9 @@ export class RobotOrchestrator {
           detail = res.detail;
         }
         lecteursMap.set(capturedUrl, {
-          nom_serveur: serverName,
-          langue,
+          nom_serveur: playerInfo.nom_serveur,
+          fournisseur: playerInfo.fournisseur,
+          langue: playerInfo.langue,
           url_iframe: capturedUrl,
           statut,
           detail,
@@ -619,7 +692,6 @@ export class RobotOrchestrator {
         const freshFrames = nowFrames.filter((u) => !prevFrames.has(u));
         const candidates: string[] = [];
 
-        // Priorité aux nouvelles iframes finales (non-conteneurs) apparues dans le DOM / frames imbriquées
         const nonContainers = freshFrames.filter((u) => !isContainerIframeUrl(u));
         if (nonContainers.length > 0) {
           candidates.push(...nonContainers);
@@ -677,8 +749,6 @@ export class RobotOrchestrator {
               const itemText = ((await itemBtn.innerText().catch(() => '')) || `Lecteur ${i + 1}`)
                 .replace(/\s+/g, ' ')
                 .trim();
-              const langue = detectLanguage(`${serverLabel} ${itemText}`);
-              const fullName = `${serverLabel} - ${itemText}`;
 
               const prevPlayCount = latestPlayUrls.length;
               const prevDomIframes = new Set(await readAllFrameIframes());
@@ -687,7 +757,7 @@ export class RobotOrchestrator {
               const resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
 
               for (const capturedUrl of resolvedUrls) {
-                await registerCapturedUrl(capturedUrl, fullName, langue);
+                await registerCapturedUrl(capturedUrl, serverLabel, itemText);
               }
             } catch {
               continue;
@@ -708,7 +778,7 @@ export class RobotOrchestrator {
             await itemBtn.click({ timeout: 5000 });
             const resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
             for (const capturedUrl of resolvedUrls) {
-              await registerCapturedUrl(capturedUrl, itemText, detectLanguage(itemText));
+              await registerCapturedUrl(capturedUrl, `Serveur ${i + 1}`, itemText);
             }
           } catch {
             continue;
@@ -716,22 +786,29 @@ export class RobotOrchestrator {
         }
       }
 
-      // Capturer aussi toute iframe vidéo déjà présente ou résolue dans les frames après chargement
       for (const frameSrc of await readAllFrameIframes()) {
         if (!isContainerIframeUrl(frameSrc)) {
-          await registerCapturedUrl(frameSrc, 'Lecteur Iframe', 'Inconnue');
+          await registerCapturedUrl(frameSrc, 'Serveur Iframe');
         }
       }
 
       const resolveExtra = extractIframeFromPayload(resolvePayload);
       if (resolveExtra) {
-        await registerCapturedUrl(resolveExtra, 'API Resolve', 'Inconnue');
+        await registerCapturedUrl(resolveExtra, 'API Resolve');
       }
 
       return {
-        titre,
+        mediaType: norm.media_type,
+        titre: norm.titre,
+        titreSerie: norm.titre_serie,
+        saison: norm.saison,
+        episode: norm.episode,
+        codeEpisode: norm.code_episode,
+        annee: norm.annee,
+        slug: norm.slug,
+        cleTri: norm.cle_tri,
         tmdbId,
-        lecteurs: Array.from(lecteursMap.values()),
+        lecteurs: sortLecteursDeterministically(Array.from(lecteursMap.values())),
       };
     } finally {
       context.off('page', closePopup);
@@ -795,7 +872,15 @@ export class RobotOrchestrator {
     this.addLog(`Test unitaire lancé sur ${safeUrl}`);
 
     let extracted: {
+      mediaType: MediaType;
       titre: string;
+      titreSerie: string | null;
+      saison: number | null;
+      episode: number | null;
+      codeEpisode: string | null;
+      annee: number | null;
+      slug: string;
+      cleTri: string;
       tmdbId: string | null;
       lecteurs: Array<PlayerUpsertInput & { detail: string }>;
     };
@@ -812,7 +897,18 @@ export class RobotOrchestrator {
       extracted = await this.extractMovieViaHttp(safeUrl, verifyDeadLinks);
     }
 
-    const filmId = this.db.upsertFilm(extracted.titre, extracted.tmdbId, safeUrl, null);
+    const filmMeta = {
+      media_type: extracted.mediaType,
+      titre_serie: extracted.titreSerie,
+      saison: extracted.saison,
+      episode: extracted.episode,
+      code_episode: extracted.codeEpisode,
+      annee: extracted.annee,
+      slug: extracted.slug,
+      cle_tri: extracted.cleTri,
+    };
+
+    const filmId = this.db.upsertFilm(extracted.titre, extracted.tmdbId, safeUrl, null, filmMeta);
     this.db.saveLecteurs(filmId, extracted.lecteurs);
     const syncRes = await this.db.syncFilmToSupabase(
       extracted.titre,
@@ -820,6 +916,7 @@ export class RobotOrchestrator {
       safeUrl,
       null,
       extracted.lecteurs,
+      filmMeta,
     );
 
     if (this.db.isSupabaseConfigured()) {
@@ -831,11 +928,15 @@ export class RobotOrchestrator {
     }
 
     this.addLog(
-      `Test terminé : "${extracted.titre}" (TMDB: ${extracted.tmdbId || 'N/A'}) — ${extracted.lecteurs.length} lecteur(s)`,
+      `Test terminé : "${extracted.titre}" [${extracted.mediaType}] (TMDB: ${extracted.tmdbId || 'N/A'}) — ${extracted.lecteurs.length} lecteur(s)`,
     );
 
     return {
+      media_type: extracted.mediaType,
       titre: extracted.titre,
+      titre_serie: extracted.titreSerie,
+      code_episode: extracted.codeEpisode,
+      annee: extracted.annee,
       tmdbId: extracted.tmdbId,
       urlSource: safeUrl,
       lecteurs: extracted.lecteurs,
@@ -921,11 +1022,23 @@ export class RobotOrchestrator {
                 )
               : await this.extractMovieViaHttp(entry.url, options.verifyDeadLinks);
 
+          const filmMeta = {
+            media_type: extracted.mediaType,
+            titre_serie: extracted.titreSerie,
+            saison: extracted.saison,
+            episode: extracted.episode,
+            code_episode: extracted.codeEpisode,
+            annee: extracted.annee,
+            slug: extracted.slug,
+            cle_tri: extracted.cleTri,
+          };
+
           const filmId = this.db.upsertFilm(
             extracted.titre,
             extracted.tmdbId,
             entry.url,
             entry.lastmod,
+            filmMeta,
           );
           const savedCount = this.db.saveLecteurs(filmId, extracted.lecteurs);
           this.playersSaved += savedCount;
@@ -937,6 +1050,7 @@ export class RobotOrchestrator {
             entry.url,
             entry.lastmod,
             extracted.lecteurs,
+            filmMeta,
           );
 
           const syncSuffix = this.db.isSupabaseConfigured()
