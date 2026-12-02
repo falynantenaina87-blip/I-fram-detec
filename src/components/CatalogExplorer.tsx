@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Copy,
   Database,
@@ -27,6 +28,8 @@ interface CatalogExplorerProps {
   onClearAll: () => Promise<void>;
 }
 
+const PAGE_SIZE = 100;
+
 const MEDIA_TYPE_LABELS: Record<MediaType, string> = {
   film: 'Film',
   serie: 'Série',
@@ -42,6 +45,13 @@ function formatCanonicalMeta(film: FilmWithLecteurs): string {
     parts.push(String(film.annee));
   }
   return parts.join(' · ');
+}
+
+function summarizeLanguages(film: FilmWithLecteurs): string {
+  const langs = Array.from(
+    new Set(film.lecteurs.map((l) => l.langue).filter((l) => Boolean(l) && l !== 'Inconnue')),
+  );
+  return langs.length > 0 ? langs.join(' / ') : '—';
 }
 
 export function CatalogExplorer({
@@ -60,8 +70,13 @@ export function CatalogExplorer({
   onClearAll,
 }: CatalogExplorerProps) {
   const [viewMode, setViewMode] = useState<'films' | 'links'>('films');
+  const [page, setPage] = useState(1);
   const [expandedFilmIds, setExpandedFilmIds] = useState<Record<number, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPage(1);
+  }, [films.length, search, mediaType, langue, statut, viewMode]);
 
   const toggleExpand = (id: number) => {
     setExpandedFilmIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -95,6 +110,13 @@ export function CatalogExplorer({
     })),
   );
 
+  const activeTotalCount = viewMode === 'films' ? films.length : allFlatLinks.length;
+  const totalPages = Math.max(1, Math.ceil(activeTotalCount / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const startIndex = (safePage - 1) * PAGE_SIZE;
+  const paginatedFilms = films.slice(startIndex, startIndex + PAGE_SIZE);
+  const paginatedLinks = allFlatLinks.slice(startIndex, startIndex + PAGE_SIZE);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 border-b border-slate-200 pb-6 lg:flex-row lg:items-end lg:justify-between">
@@ -103,7 +125,7 @@ export function CatalogExplorer({
             Catalogue &amp; Lecteurs Extraits
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Classement normalisé pour films, séries et animés (titre canonique, code SxxExx et tri stable).
+            Classement normalisé pour films, séries et animés (1000+ épisodes, code SxxExx, VO/VF/VOSTFR et tri stable).
           </p>
         </div>
 
@@ -170,7 +192,7 @@ export function CatalogExplorer({
       <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-5 md:grid-cols-5">
         <div className="md:col-span-2">
           <label htmlFor="catalog-search" className="block text-xs font-medium text-slate-600">
-            Rechercher (titre, code S01E01, TMDB ID, serveur)
+            Rechercher (titre, code S01E1000, langue, serveur)
           </label>
           <div className="relative mt-1.5">
             <Search
@@ -182,7 +204,7 @@ export function CatalogExplorer({
               type="search"
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Ex : Horizons, S01E01, 845210, Vidzy..."
+              placeholder="Ex : One Piece, S01E1000, VOSTFR, VOE..."
               className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
             />
           </div>
@@ -279,7 +301,7 @@ export function CatalogExplorer({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {allFlatLinks.map(({ film, lecteur }) => {
+                {paginatedLinks.map(({ film, lecteur }) => {
                   const key = `flat-${lecteur.id}`;
                   const isCopied = copiedId === key;
                   return (
@@ -346,14 +368,14 @@ export function CatalogExplorer({
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
                   <th className="py-3 pl-5 pr-3">Titre normalisé &amp; Slug</th>
                   <th className="py-3 px-3">Classement</th>
-                  <th className="py-3 px-3">TMDB ID</th>
+                  <th className="py-3 px-3">Langues</th>
                   <th className="py-3 px-3">Lecteurs</th>
                   <th className="py-3 px-3">Dernière maj</th>
                   <th className="py-3 pl-3 pr-5 text-right">Détails</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {films.map((film) => {
+                {paginatedFilms.map((film) => {
                   const isExpanded = Boolean(expandedFilmIds[film.id]);
                   const activeCount = film.lecteurs.filter((l) => l.statut === 'actif').length;
                   const deadCount = film.lecteurs.filter((l) => l.statut === 'mort').length;
@@ -373,6 +395,35 @@ export function CatalogExplorer({
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {activeTotalCount > PAGE_SIZE && (
+          <div className="flex flex-col items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-600 sm:flex-row">
+            <span className="font-mono tabular-nums">
+              Affichage {startIndex + 1}–{Math.min(startIndex + PAGE_SIZE, activeTotalCount)} sur{' '}
+              {activeTotalCount} · Page {safePage} / {totalPages}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={safePage <= 1}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Précédent</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={safePage >= totalPages}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <span>Suivant</span>
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -409,8 +460,8 @@ function FragmentRow({
         <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
           {formatCanonicalMeta(film)}
         </td>
-        <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700">
-          {film.tmdb_id || '—'}
+        <td className="py-3.5 px-3 font-mono text-xs text-slate-700 whitespace-nowrap">
+          {summarizeLanguages(film)}
         </td>
         <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
           <span>{film.lecteurs.length} total</span>

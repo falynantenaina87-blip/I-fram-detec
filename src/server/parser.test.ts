@@ -9,6 +9,7 @@ import {
   extractResolveParamsFromUrl,
   extractTmdbIdFromUrl,
   isContainerIframeUrl,
+  isExtractableMediaUrl,
   isIgnoredIframeUrl,
   normalizeBaseUrl,
   normalizeLanguage,
@@ -21,15 +22,17 @@ import {
   validatePublicHttpUrl,
 } from './parser.ts';
 
-test('parseSitemapIndex keeps film, series, anime, and episode sitemaps while excluding editorial pages', () => {
+test('parseSitemapIndex keeps film, series, anime, and Madara wp-manga sitemaps while excluding editorial pages', () => {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
     <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
       <sitemap><loc>https://source.example.test/page-sitemap.xml</loc></sitemap>
       <sitemap><loc>https://source.example.test/category-sitemap.xml</loc></sitemap>
+      <sitemap><loc>https://source.example.test/wp-manga-genre-sitemap.xml</loc></sitemap>
       <sitemap><loc>https://source.example.test/movies-sitemap1.xml</loc></sitemap>
       <sitemap><loc>https://source.example.test/series-sitemap1.xml</loc></sitemap>
       <sitemap><loc>https://source.example.test/animes-sitemap1.xml</loc></sitemap>
       <sitemap><loc>https://source.example.test/episodes-sitemap1.xml</loc></sitemap>
+      <sitemap><loc>https://source.example.test/wp-manga-sitemap1.xml</loc></sitemap>
     </sitemapindex>`;
 
   assert.deepEqual(parseSitemapIndex(xml), [
@@ -37,12 +40,22 @@ test('parseSitemapIndex keeps film, series, anime, and episode sitemaps while ex
     'https://source.example.test/series-sitemap1.xml',
     'https://source.example.test/animes-sitemap1.xml',
     'https://source.example.test/episodes-sitemap1.xml',
+    'https://source.example.test/wp-manga-sitemap1.xml',
   ]);
 });
 
-test('parseMovieSitemap extracts loc and lastmod and deduplicates', () => {
+test('isExtractableMediaUrl and parseMovieSitemap filter listing/navigation pages while keeping episode and film URLs', () => {
+  assert.equal(isExtractableMediaUrl('https://source.example.test/'), false);
+  assert.equal(isExtractableMediaUrl('https://source.example.test/movies/'), false);
+  assert.equal(isExtractableMediaUrl('https://source.example.test/liste-danimes/'), false);
+  assert.equal(isExtractableMediaUrl('https://source.example.test/nouveaux-ajouts/'), false);
+  assert.equal(isExtractableMediaUrl('https://source.example.test/anime/one-piece/one-piece-1085-vo/'), true);
+
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
     <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://source.example.test/</loc></url>
+      <url><loc>https://source.example.test/movies/</loc></url>
+      <url><loc>https://source.example.test/liste-danimes/</loc></url>
       <url>
         <loc>https://source.example.test/film/film-alpha/</loc>
         <lastmod>2026-11-20T10:15:00+00:00</lastmod>
@@ -52,13 +65,17 @@ test('parseMovieSitemap extracts loc and lastmod and deduplicates', () => {
         <lastmod>2026-11-20T10:15:00+00:00</lastmod>
       </url>
       <url>
-        <loc>https://source.example.test/film/film-beta/</loc>
+        <loc>https://source.example.test/anime/one-piece/one-piece-1085-vo/</loc>
+        <lastmod>2026-12-02T17:21:34+00:00</lastmod>
       </url>
     </urlset>`;
 
   assert.deepEqual(parseMovieSitemap(xml), [
     { url: 'https://source.example.test/film/film-alpha/', lastmod: '2026-11-20T10:15:00+00:00' },
-    { url: 'https://source.example.test/film/film-beta/', lastmod: null },
+    {
+      url: 'https://source.example.test/anime/one-piece/one-piece-1085-vo/',
+      lastmod: '2026-12-02T17:21:34+00:00',
+    },
   ]);
 });
 
@@ -76,7 +93,7 @@ test('classifyAndNormalizeMedia normalizes films, series episodes, and animes in
     code_episode: null,
     annee: 2024,
     slug: 'horizons-paralleles-2024',
-    cle_tri: '1_film|horizons-paralleles|000|000|2024',
+    cle_tri: '1_film|horizons-paralleles|000|0000|2024',
   });
 
   const serie1 = classifyAndNormalizeMedia({
@@ -93,7 +110,7 @@ test('classifyAndNormalizeMedia normalizes films, series episodes, and animes in
     code_episode: 'S01E08',
     annee: 2025,
     slug: 'les-ombres-du-nord-s01e08',
-    cle_tri: '2_serie|les-ombres-du-nord|001|008|2025',
+    cle_tri: '2_serie|les-ombres-du-nord|001|0008|2025',
   });
 
   const serie2 = classifyAndNormalizeMedia({
@@ -117,11 +134,56 @@ test('classifyAndNormalizeMedia normalizes films, series episodes, and animes in
     code_episode: 'S01E03',
     annee: null,
     slug: 'lame-d-ether-s01e03',
-    cle_tri: '3_anime|lame-d-ether|001|003|0000',
+    cle_tri: '3_anime|lame-d-ether|001|0003|0000',
   });
 });
 
-test('normalizePlayerInfo cleans counter digits and formats server and provider consistently', () => {
+test('classifyAndNormalizeMedia supports Madara 1000+ episodes, S2 slugs, and VO/VF grouping', () => {
+  const ep999 = classifyAndNormalizeMedia({
+    rawTitle: 'One Piece - 999 VO',
+    url: 'https://source.example.test/anime/one-piece/one-piece-999-vo/',
+  });
+  const ep1000 = classifyAndNormalizeMedia({
+    rawTitle: 'One Piece - 1000 VO',
+    url: 'https://source.example.test/anime/one-piece/one-piece-1000-vo/',
+  });
+  const ep1085 = classifyAndNormalizeMedia({
+    rawTitle: 'One Piece',
+    url: 'https://source.example.test/anime/one-piece/one-piece-1085-vo/',
+    episodeHint: 1085,
+  });
+
+  assert.equal(ep999.code_episode, 'S01E999');
+  assert.equal(ep1000.code_episode, 'S01E1000');
+  assert.equal(ep1085.code_episode, 'S01E1085');
+  assert.equal(ep1000.titre, 'One Piece — S01E1000');
+  assert.ok(ep999.cle_tri < ep1000.cle_tri);
+  assert.ok(ep1000.cle_tri < ep1085.cle_tri);
+
+  const tennisS2 = classifyAndNormalizeMedia({
+    rawTitle: 'Shin Tennis no Ouji-sama: U-17 WORLD CUP S2 - 01 VOSTFR',
+    url: 'https://source.example.test/anime/the-prince-of-tennis-ii-u-17-world-cup-s2/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr/',
+  });
+  assert.equal(tennisS2.media_type, 'anime');
+  assert.equal(tennisS2.saison, 2);
+  assert.equal(tennisS2.episode, 1);
+  assert.equal(tennisS2.code_episode, 'S02E01');
+
+  const rayearthVf = classifyAndNormalizeMedia({
+    rawTitle: 'Magic Knight Rayearth 2026 VF - 06',
+    url: 'https://source.example.test/anime/magic-knight-rayearth-2026-vf/magic-knight-rayearth-2026-06-vf/',
+  });
+  const rayearthVostfr = classifyAndNormalizeMedia({
+    rawTitle: 'Magic Knight Rayearth 2026 - 09 VOSTFR',
+    url: 'https://source.example.test/anime/magic-knight-rayearth-2026/magic-knight-rayearth-2026-09-vostfr/',
+  });
+  assert.equal(rayearthVf.code_episode, 'S01E06');
+  assert.equal(rayearthVostfr.code_episode, 'S01E09');
+  assert.equal(rayearthVf.titre_serie, rayearthVostfr.titre_serie);
+  assert.ok(rayearthVf.cle_tri < rayearthVostfr.cle_tri);
+});
+
+test('normalizePlayerInfo cleans counter digits, Madara host-select options, and inherits fallback VO/VF language', () => {
   assert.deepEqual(
     normalizePlayerInfo({
       rawServerLabel: 'Serveur 1 3',
@@ -147,11 +209,40 @@ test('normalizePlayerInfo cleans counter digits and formats server and provider 
       langue: 'VOSTFR',
     },
   );
+
+  assert.deepEqual(
+    normalizePlayerInfo({
+      rawServerLabel: 'Serveur 2',
+      rawItemLabel: 'LECTEUR MOON',
+      urlIframe: 'https://host5.example.test/e/8l4a2frxbb5c',
+      fallbackLang: 'VO',
+    }),
+    {
+      nom_serveur: 'Serveur 2 · MOON',
+      fournisseur: 'MOON',
+      langue: 'VO',
+    },
+  );
+
+  assert.deepEqual(
+    normalizePlayerInfo({
+      rawServerLabel: 'Serveur 1',
+      rawItemLabel: 'LECTEUR myTV',
+      urlIframe: 'https://embed2-voe.example.test/embed-abc.html',
+      fallbackLang: 'VF',
+    }),
+    {
+      nom_serveur: 'Serveur 1 · MyTV',
+      fournisseur: 'MyTV',
+      langue: 'VF',
+    },
+  );
 });
 
-test('sortLecteursDeterministically orders active before dead, VF before VOSTFR, and Server 1 before Server 2', () => {
+test('sortLecteursDeterministically orders active before dead, VF before VOSTFR before VO, and Server 1 before Server 2', () => {
   const sorted = sortLecteursDeterministically([
     { statut: 'mort', langue: 'VF', nom_serveur: 'Serveur 1 · Vidzy', url_iframe: 'https://z.test/1' },
+    { statut: 'actif', langue: 'VO', nom_serveur: 'Serveur 1 · MyTV', url_iframe: 'https://vo.test/1' },
     { statut: 'actif', langue: 'VOSTFR', nom_serveur: 'Serveur 1 · Vidmoly', url_iframe: 'https://b.test/1' },
     { statut: 'actif', langue: 'VF', nom_serveur: 'Serveur 10 · Uqload', url_iframe: 'https://c.test/1' },
     { statut: 'actif', langue: 'VF', nom_serveur: 'Serveur 2 · Vidzy', url_iframe: 'https://a.test/1' },
@@ -163,6 +254,7 @@ test('sortLecteursDeterministically orders active before dead, VF before VOSTFR,
       'actif:VF:Serveur 2 · Vidzy',
       'actif:VF:Serveur 10 · Uqload',
       'actif:VOSTFR:Serveur 1 · Vidmoly',
+      'actif:VO:Serveur 1 · MyTV',
       'mort:VF:Serveur 1 · Vidzy',
     ],
   );
@@ -191,11 +283,12 @@ test('extractIframeFromPayload handles JSON objects, nested HTML iframes, and pr
   );
 });
 
-test('detectLanguage & normalizeLanguage recognize VF, TRUEFRENCH, SUBFRENCH, VOSTFR, MULTI, and fallback', () => {
+test('detectLanguage & normalizeLanguage recognize VF, TRUEFRENCH, SUBFRENCH, VOSTFR, VO, MULTI, and fallback', () => {
   assert.equal(detectLanguage('Serveur 1 VF Vidzy'), 'VF');
   assert.equal(normalizeLanguage('TRUEFRENCH'), 'VF');
   assert.equal(normalizeLanguage('SUBFRENCH'), 'VOSTFR');
   assert.equal(detectLanguage('Serveur 2 - VOSTFR Vidmoly'), 'VOSTFR');
+  assert.equal(detectLanguage('One Piece 1085 VO'), 'VO');
   assert.equal(detectLanguage('Lecteurvideo'), 'Inconnue');
 });
 
@@ -238,9 +331,11 @@ test('parseCookiesForOrigin supports header strings, Cookie: prefix, and JSON ar
   );
 });
 
-test('isIgnoredIframeUrl and isContainerIframeUrl classify iframe URLs accurately', () => {
+test('isIgnoredIframeUrl and isContainerIframeUrl filter trailers/trackers and classify iframe URLs accurately', () => {
   assert.equal(isIgnoredIframeUrl('about:blank'), true);
   assert.equal(isIgnoredIframeUrl('https://www.google.com/recaptcha/api2/anchor'), true);
+  assert.equal(isIgnoredIframeUrl('https://www.youtube.com/embed/bsNeADDQFD4?enablejsapi=1'), true);
+  assert.equal(isIgnoredIframeUrl('https://youtu.be/bsNeADDQFD4'), true);
   assert.equal(isIgnoredIframeUrl('https://player.example.test/e/abc123'), false);
   assert.equal(isContainerIframeUrl('https://host5.example.test/embed.php?id=123'), true);
   assert.equal(isContainerIframeUrl('https://player.example.test/e/abc123'), false);
@@ -265,3 +360,4 @@ test('diagnosePreflightFailure maps HTTP 403, 0 players, timeouts, and Supabase 
   const net = diagnosePreflightFailure({ errorMessage: 'fetch failed ECONNREFUSED' });
   assert.equal(net.code, 'TIMEOUT_OR_NETWORK');
 });
+

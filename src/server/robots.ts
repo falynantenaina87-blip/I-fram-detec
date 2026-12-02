@@ -17,6 +17,7 @@ import {
   isContainerIframeUrl,
   isIgnoredIframeUrl,
   normalizeBaseUrl,
+  normalizeLanguage,
   normalizePlayerInfo,
   parseCookiesForOrigin,
   parseMovieSitemap,
@@ -382,7 +383,7 @@ export class RobotOrchestrator {
   }
 
   // -------------------------------------------------------------------------
-  // ROBOT 1 : DÉCOUVERTE SITEMAP XML
+  // ROBOT 1 : DÉCOUVERTE SITEMAP XML (INDEX OU DIRECT)
   // -------------------------------------------------------------------------
   async discoverSitemap(): Promise<RobotStatusSnapshot['sitemapSummary']> {
     if (this.status === 'running' || this.status === 'paused') {
@@ -401,55 +402,124 @@ export class RobotOrchestrator {
     this.current = 0;
     this.total = 0;
     this.errors = 0;
-    this.currentUrl = `${baseUrl}/sitemap_index.xml`;
-    this.addLog(`Robot Sitemap démarré sur ${baseUrl}/sitemap_index.xml`);
+    const candidateSitemaps = [
+      `${baseUrl}/sitemap.xml`,
+      `${baseUrl}/sitemap_index.xml`,
+      `${baseUrl}/wp-sitemap.xml`,
+    ];
+    this.currentUrl = candidateSitemaps[0];
+    this.addLog(`Robot Sitemap démarré sur ${baseUrl}`);
 
     try {
-      const indexUrl = validatePublicHttpUrl(`${baseUrl}/sitemap_index.xml`);
-      const indexResp = await fetch(indexUrl, {
-        headers: this.buildHeaders(baseUrl),
-      });
-      if (!indexResp.ok) {
-        throw new Error(`Échec lecture sitemap_index.xml (HTTP ${indexResp.status})`);
-      }
-
-      const indexXml = await indexResp.text();
-      const subSitemaps = parseSitemapIndex(indexXml);
-      this.subSitemapsCount = subSitemaps.length;
-      this.total = subSitemaps.length;
-      this.addLog(`Sous-sitemaps films détectés : ${subSitemaps.length}`);
-
-      const allEntries: SitemapEntry[] = [];
-      const seenUrls = new Set<string>();
       const sourceHost = new URL(baseUrl).host;
+      let subSitemaps: string[] = [];
+      let directEntries: SitemapEntry[] = [];
+      let matchedEntrypoint: string | null = null;
+      let lastHttpError: string | null = null;
 
-      for (let i = 0; i < subSitemaps.length; i += 1) {
-        const smUrl = validatePublicHttpUrl(subSitemaps[i], sourceHost);
-        this.current = i + 1;
-        this.currentUrl = smUrl;
+      for (const candidate of candidateSitemaps) {
+        this.currentUrl = candidate;
         try {
-          const smResp = await fetch(smUrl, { headers: this.buildHeaders(baseUrl) });
-          if (!smResp.ok) {
-            this.errors += 1;
-            this.addLog(`Erreur HTTP ${smResp.status} sur ${smUrl}`);
+          const safeCandidate = validatePublicHttpUrl(candidate, sourceHost);
+          const resp = await fetch(safeCandidate, { headers: this.buildHeaders(baseUrl) });
+          if (!resp.ok) {
+            lastHttpError = `HTTP ${resp.status} sur ${candidate}`;
             continue;
           }
-          const smXml = await smResp.text();
-          const parsed = parseMovieSitemap(smXml);
-          let localCount = 0;
-          for (const entry of parsed) {
-            if (!seenUrls.has(entry.url)) {
-              seenUrls.add(entry.url);
-              allEntries.push(entry);
-              localCount += 1;
-            }
+          const xml = await resp.text();
+          const parsedSubs = parseSitemapIndex(xml);
+          const parsedDirect = parseMovieSitemap(xml);
+          if (parsedSubs.length > 0 || parsedDirect.length > 0) {
+            subSitemaps = parsedSubs;
+            directEntries = parsedDirect;
+            matchedEntrypoint = candidate;
+            break;
           }
-          this.addLog(`  ↳ ${smUrl} : ${localCount} fiches trouvées`);
         } catch (err) {
-          this.errors += 1;
-          this.addLog(`  ↳ Erreur ${smUrl} : ${err instanceof Error ? err.message : 'Inconnue'}`);
+          lastHttpError = err instanceof Error ? err.message : 'Erreur lecture sitemap';
         }
       }
+
+      if (!matchedEntrypoint) {
+        throw new Error(
+          lastHttpError || 'Aucun sitemap XML valide trouvé (/sitemap.xml, /sitemap_index.xml ou /wp-sitemap.xml).',
+        );
+      }
+
+      this.addLog(`Sitemap détecté : ${matchedEntrypoint}`);
+      this.subSitemapsCount = subSitemaps.length > 0 ? subSitemaps.length : 1;
+      this.total = subSitemaps.length > 0 ? subSitemaps.length : 1;
+
+      const rawEntries: SitemapEntry[] = [];
+      const seenUrls = new Set<string>();
+
+      for (const entry of directEntries) {
+        if (!seenUrls.has(entry.url)) {
+          seenUrls.add(entry.url);
+          rawEntries.push(entry);
+        }
+      }
+
+      if (directEntries.length > 0) {
+        this.current = 1;
+        this.addLog(`  ↳ Sitemap direct : ${directEntries.length} fiche(s) trouvée(s)`);
+      }
+
+      if (subSitemaps.length > 0) {
+        this.addLog(`Sous-sitemaps médias détectés : ${subSitemaps.length}`);
+        for (let i = 0; i < subSitemaps.length; i += 1) {
+          const smUrl = validatePublicHttpUrl(subSitemaps[i], sourceHost);
+          this.current = i + 1;
+          this.currentUrl = smUrl;
+          try {
+            const smResp = await fetch(smUrl, { headers: this.buildHeaders(baseUrl) });
+            if (!smResp.ok) {
+              this.errors += 1;
+              this.addLog(`Erreur HTTP ${smResp.status} sur ${smUrl}`);
+              continue;
+            }
+            const smXml = await smResp.text();
+            const parsed = parseMovieSitemap(smXml);
+            let localCount = 0;
+            for (const entry of parsed) {
+              if (!seenUrls.has(entry.url)) {
+                seenUrls.add(entry.url);
+                rawEntries.push(entry);
+                localCount += 1;
+              }
+            }
+            this.addLog(`  ↳ ${smUrl} : ${localCount} fiches trouvées`);
+          } catch (err) {
+            this.errors += 1;
+            this.addLog(`  ↳ Erreur ${smUrl} : ${err instanceof Error ? err.message : 'Inconnue'}`);
+          }
+        }
+      }
+
+      // Si des URLs d'épisodes existent (/anime/nom/ep/), ignorer la fiche vitrine (/anime/nom/) sans épisode
+      const allNormalizedPaths = rawEntries.map((e) => {
+        try {
+          return new URL(e.url).pathname.replace(/\/+$/, '');
+        } catch {
+          return e.url.replace(/\/+$/, '');
+        }
+      });
+      const parentPrefixSet = new Set<string>();
+      for (const p of allNormalizedPaths) {
+        const parts = p.split('/').filter(Boolean);
+        if (parts.length >= 3) {
+          parentPrefixSet.add(`/${parts.slice(0, 2).join('/')}`);
+        }
+      }
+
+      const allEntries = rawEntries.filter((entry, idx) => {
+        const p = allNormalizedPaths[idx];
+        const parts = p.split('/').filter(Boolean);
+        if (parts.length === 2 && parentPrefixSet.has(p)) {
+          return false;
+        }
+        return true;
+      });
 
       this.discoveredEntries = allEntries;
       this.lastDiscoveredAt = new Date().toISOString();
@@ -504,11 +574,30 @@ export class RobotOrchestrator {
     const pid = pidMatch?.[1] || null;
     const yearHint = yearMatch ? Number(yearMatch[1]) : null;
 
+    const selectedChapterText = $(
+      'select.selectpicker_chapter option[selected], select.c-selectpicker option[selected]',
+    )
+      .first()
+      .text()
+      .trim();
+    const episodeHint = /^\d{1,4}$/.test(selectedChapterText)
+      ? Number(selectedChapterText)
+      : null;
+
     const preNorm = classifyAndNormalizeMedia({
       rawTitle: rawTitre,
       url: movieUrl,
       yearHint,
+      episodeHint,
     });
+    const episodeLang = normalizeLanguage(`${rawTitre} ${movieUrl}`);
+
+    const selectedHostLabel = $(
+      'select.host-select option[selected], select.selectpicker.host-select option[selected], select.host-select option',
+    )
+      .first()
+      .text()
+      .trim();
 
     const lecteursMap = new Map<string, PlayerUpsertInput & { detail: string }>();
 
@@ -519,8 +608,10 @@ export class RobotOrchestrator {
       const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
       if (src.startsWith('http') && !isIgnoredIframeUrl(src) && !lecteursMap.has(src)) {
         const playerInfo = normalizePlayerInfo({
-          rawServerLabel: 'Serveur DOM',
+          rawServerLabel: selectedHostLabel ? 'Serveur 1' : 'Serveur DOM',
+          rawItemLabel: selectedHostLabel || undefined,
           urlIframe: src,
+          fallbackLang: episodeLang,
         });
         lecteursMap.set(src, {
           nom_serveur: playerInfo.nom_serveur,
@@ -673,15 +764,18 @@ export class RobotOrchestrator {
             }
           }
         } else if (resp.request().resourceType() === 'sub_frame') {
-          if (resp.status() === 404 || resp.status() === 410) {
-            networkDeadUrls.add(respUrl);
-          }
-          if (
-            !isIgnoredIframeUrl(respUrl) &&
-            !isContainerIframeUrl(respUrl) &&
-            !respUrl.startsWith(pageOrigin)
-          ) {
-            latestPlayUrls.push(respUrl);
+          const parentFrame = resp.frame().parentFrame();
+          if (parentFrame === page.mainFrame()) {
+            if (resp.status() === 404 || resp.status() === 410) {
+              networkDeadUrls.add(respUrl);
+            }
+            if (
+              !isIgnoredIframeUrl(respUrl) &&
+              !isContainerIframeUrl(respUrl) &&
+              !respUrl.startsWith(pageOrigin)
+            ) {
+              latestPlayUrls.push(respUrl);
+            }
           }
         } else if (
           (resp.status() === 404 || resp.status() === 410) &&
@@ -699,72 +793,117 @@ export class RobotOrchestrator {
     try {
       await page.goto(movieUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
       await page
-        .waitForResponse((r) => r.url().includes('/wp-json/coflix/v1/resolve'), { timeout: 9000 })
+        .waitForResponse((r) => r.url().includes('/wp-json/coflix/v1/resolve'), { timeout: 6000 })
         .catch(() => undefined);
       await page.waitForTimeout(1500);
 
-      const rawTitre = await page
+      const pageMeta = await page
         .evaluate(() => {
           const h1 = document.querySelector('h1')?.textContent?.trim();
           const og = document
             .querySelector('meta[property="og:title"]')
             ?.getAttribute('content')
             ?.trim();
-          return h1 || og || document.title.trim() || 'Média sans titre';
+          const chapterSelect = document.querySelector(
+            'select.selectpicker_chapter, select.c-selectpicker',
+          ) as HTMLSelectElement | null;
+          const chapterOpt = chapterSelect?.options[chapterSelect.selectedIndex]?.textContent?.trim();
+          return {
+            title: h1 || og || document.title.trim() || 'Média sans titre',
+            chapterOpt: chapterOpt || '',
+          };
         })
-        .catch(() => 'Média sans titre');
+        .catch(() => ({ title: 'Média sans titre', chapterOpt: '' }));
+
+      const rawTitre = pageMeta.title;
+      const episodeHint = /^\d{1,4}$/.test(pageMeta.chapterOpt)
+        ? Number(pageMeta.chapterOpt)
+        : null;
+      const episodeLang = normalizeLanguage(`${rawTitre} ${movieUrl}`);
 
       const norm = classifyAndNormalizeMedia({
         rawTitle: rawTitre,
         url: movieUrl,
         mediaHint: resolveMediaHint,
         yearHint: resolveYearHint,
+        episodeHint,
       });
 
-      const readAllFrameIframes = async (): Promise<string[]> => {
+      const readMainDomIframes = async (): Promise<string[]> => {
         const collected: string[] = [];
         const seen = new Set<string>();
-        const pageOrigin = new URL(movieUrl).origin;
-
-        for (const frame of page.frames()) {
-          const frameUrl = frame.url();
-          if (
-            frame !== page.mainFrame() &&
-            !isIgnoredIframeUrl(frameUrl) &&
-            !frameUrl.startsWith(pageOrigin)
-          ) {
-            if (!seen.has(frameUrl)) {
-              seen.add(frameUrl);
-              collected.push(frameUrl);
+        try {
+          const directUrls = await page.mainFrame().evaluate(() => {
+            const urls: string[] = [];
+            document.querySelectorAll('iframe').forEach((el) => {
+              const raw = (el.getAttribute('src') || el.getAttribute('data-src') || '').trim();
+              if (!raw || raw.startsWith('about:')) return;
+              urls.push(raw.startsWith('//') ? `https:${raw}` : raw);
+            });
+            return urls;
+          });
+          for (const candidate of directUrls) {
+            if (!isIgnoredIframeUrl(candidate) && !seen.has(candidate)) {
+              seen.add(candidate);
+              collected.push(candidate);
             }
           }
+        } catch {
+          // Ignore DOM evaluation error
+        }
+        return collected;
+      };
 
-          try {
-            const innerUrls = await frame.evaluate(() => {
-              const urls: string[] = [];
-              document.querySelectorAll('iframe').forEach((el) => {
-                const raw = (el.getAttribute('src') || el.getAttribute('data-src') || '').trim();
-                if (!raw || raw.startsWith('about:')) return;
-                urls.push(raw.startsWith('//') ? `https:${raw}` : raw);
+      const readAllFrameIframes = async (): Promise<string[]> => {
+        const directMain = await readMainDomIframes();
+        const collected: string[] = [...directMain];
+        const seen = new Set<string>(directMain);
+
+        // Explorer les frames enfants directs uniquement s'ils sont des conteneurs (embed.php/video.php)
+        // ou si aucune iframe externe directe n'a été trouvée dans le mainFrame
+        const nonContainerMainCount = directMain.filter((u) => !isContainerIframeUrl(u)).length;
+        for (const frame of page.frames()) {
+          if (frame === page.mainFrame() || frame.parentFrame() !== page.mainFrame()) {
+            continue;
+          }
+          const frameUrl = frame.url();
+          if (
+            nonContainerMainCount === 0 &&
+            frameUrl &&
+            !isIgnoredIframeUrl(frameUrl) &&
+            !frameUrl.startsWith(pageOrigin) &&
+            !seen.has(frameUrl)
+          ) {
+            seen.add(frameUrl);
+            collected.push(frameUrl);
+          }
+
+          if (isContainerIframeUrl(frameUrl)) {
+            try {
+              const innerUrls = await frame.evaluate(() => {
+                const urls: string[] = [];
+                document.querySelectorAll('iframe').forEach((el) => {
+                  const raw = (el.getAttribute('src') || el.getAttribute('data-src') || '').trim();
+                  if (!raw || raw.startsWith('about:')) return;
+                  urls.push(raw.startsWith('//') ? `https:${raw}` : raw);
+                });
+                return urls;
               });
-              return urls;
-            });
-            for (const candidate of innerUrls) {
-              if (!isIgnoredIframeUrl(candidate) && !seen.has(candidate)) {
-                seen.add(candidate);
-                collected.push(candidate);
+              for (const candidate of innerUrls) {
+                if (!isIgnoredIframeUrl(candidate) && !seen.has(candidate)) {
+                  seen.add(candidate);
+                  collected.push(candidate);
+                }
               }
+            } catch {
+              // Cross-origin frame
             }
-          } catch {
-            // Cross-origin or detached frame: URL already captured via frame.url()
           }
         }
         return collected;
       };
 
       const lecteursMap = new Map<string, PlayerUpsertInput & { detail: string }>();
-      const menuButtons = page.locator('button.cfp-menu-btn');
-      const menuCount = await menuButtons.count();
 
       const registerCapturedUrl = async (
         capturedUrl: string | null,
@@ -776,6 +915,7 @@ export class RobotOrchestrator {
           rawServerLabel,
           rawItemLabel,
           urlIframe: capturedUrl,
+          fallbackLang: episodeLang,
         });
         let statut: 'actif' | 'mort' = networkDeadUrls.has(capturedUrl) ? 'mort' : 'actif';
         let detail = statut === 'mort' ? 'HTTP 404/410 réseau' : 'OK';
@@ -829,6 +969,126 @@ export class RobotOrchestrator {
         return Array.from(new Set(candidates));
       };
 
+      // ---------------------------------------------------------------------
+      // STRATÉGIE A : Sélecteur Madara <select class="selectpicker host-select">
+      // ---------------------------------------------------------------------
+      const hostSelect = page.locator('select.host-select, select.selectpicker.host-select').first();
+      const hasHostSelect = (await hostSelect.count()) > 0;
+
+      if (hasHostSelect) {
+        const hostOptions = await hostSelect
+          .evaluate((el) => {
+            const sel = el as HTMLSelectElement;
+            return Array.from(sel.options).map((opt, index) => ({
+              index,
+              value: opt.value,
+              label: (opt.textContent || '').replace(/\s+/g, ' ').trim(),
+              selected: opt.selected,
+            }));
+          })
+          .catch(() => []);
+
+        const validOptions = hostOptions.filter(
+          (o) => o.label && !/choisir|select|aucun/i.test(o.label),
+        );
+
+        const initialOpt = validOptions.find((o) => o.selected) || validOptions[0];
+        const initialFrames = (await readAllFrameIframes()).filter((u) => !isContainerIframeUrl(u));
+        if (initialOpt && initialFrames.length > 0) {
+          for (const frameSrc of initialFrames) {
+            await registerCapturedUrl(
+              frameSrc,
+              `Serveur ${initialOpt.index + 1}`,
+              initialOpt.label,
+            );
+          }
+        }
+
+        for (const opt of validOptions) {
+          if (initialOpt && opt.index === initialOpt.index && initialFrames.length > 0) {
+            continue;
+          }
+
+          try {
+            const prevDomIframes = new Set(await readAllFrameIframes());
+            const prevPlayCount = latestPlayUrls.length;
+
+            await hostSelect.evaluate((el, idx) => {
+              const sel = el as HTMLSelectElement;
+              sel.selectedIndex = idx;
+              sel.dispatchEvent(new Event('change', { bubbles: true }));
+              const win = window as unknown as {
+                jQuery?: (node: Element) => {
+                  val: (v: string) => { trigger: (ev: string) => void };
+                  trigger: (ev: string) => void;
+                };
+              };
+              if (win.jQuery && sel.options[idx]) {
+                try {
+                  win.jQuery(sel).val(sel.options[idx].value).trigger('change');
+                } catch {
+                  // Ignore jQuery trigger issue
+                }
+              }
+            }, opt.index);
+
+            let capturedForOpt: string[] = [];
+            for (let attempt = 0; attempt < 10; attempt += 1) {
+              await page.waitForTimeout(350);
+              const nowFrames = (await readAllFrameIframes()).filter(
+                (u) => !isContainerIframeUrl(u),
+              );
+              const fresh = nowFrames.filter((u) => !prevDomIframes.has(u));
+              if (fresh.length > 0) {
+                capturedForOpt = fresh;
+                break;
+              }
+              if (latestPlayUrls.length > prevPlayCount) {
+                const latest = latestPlayUrls[latestPlayUrls.length - 1];
+                if (!prevDomIframes.has(latest)) {
+                  capturedForOpt = [latest];
+                  break;
+                }
+              }
+              if (attempt === 4) {
+                // Fallback clic sur le menu bootstrap-select visible
+                const bsToggle = page
+                  .locator('div.bootstrap-select button.dropdown-toggle')
+                  .first();
+                if ((await bsToggle.count()) > 0 && (await bsToggle.isVisible())) {
+                  await bsToggle.click({ timeout: 2500 }).catch(() => undefined);
+                  const bsItem = page
+                    .locator(
+                      'div.bootstrap-select.open ul.dropdown-menu li a, div.bootstrap-select.show .dropdown-menu a, div.bootstrap-select.open .dropdown-item, div.bootstrap-select.show .dropdown-item',
+                    )
+                    .nth(opt.index);
+                  await bsItem.click({ timeout: 2500 }).catch(() => undefined);
+                }
+              }
+            }
+
+            if (capturedForOpt.length === 0) {
+              const fallbackNow = (await readAllFrameIframes()).filter(
+                (u) => !isContainerIframeUrl(u) && !lecteursMap.has(u),
+              );
+              capturedForOpt = fallbackNow;
+            }
+
+            for (const capturedUrl of capturedForOpt) {
+              await registerCapturedUrl(capturedUrl, `Serveur ${opt.index + 1}`, opt.label);
+            }
+          } catch {
+            continue;
+          }
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // STRATÉGIE B : Menus serveurs Coflix (button.cfp-menu-btn / cfp-item)
+      // ---------------------------------------------------------------------
+      const menuButtons = page.locator('button.cfp-menu-btn');
+      const menuCount = await menuButtons.count();
+
       if (menuCount > 0) {
         for (let m = 0; m < menuCount; m += 1) {
           const menuBtn = menuButtons.nth(m);
@@ -875,7 +1135,7 @@ export class RobotOrchestrator {
             }
           }
         }
-      } else {
+      } else if (!hasHostSelect) {
         const directItems = page.locator('button.cfp-item');
         const directCount = await directItems.count();
         for (let i = 0; i < directCount; i += 1) {
@@ -897,9 +1157,11 @@ export class RobotOrchestrator {
         }
       }
 
-      for (const frameSrc of await readAllFrameIframes()) {
-        if (!isContainerIframeUrl(frameSrc)) {
-          await registerCapturedUrl(frameSrc, 'Serveur Iframe');
+      if (lecteursMap.size === 0) {
+        for (const frameSrc of await readAllFrameIframes()) {
+          if (!isContainerIframeUrl(frameSrc)) {
+            await registerCapturedUrl(frameSrc, 'Serveur Iframe');
+          }
         }
       }
 

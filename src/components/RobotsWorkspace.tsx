@@ -566,8 +566,8 @@ export function RobotsWorkspace({
                 <FileSearch className="h-4 w-4 text-slate-400" aria-hidden="true" />
               </div>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Explore <code className="font-mono text-xs text-slate-800">/sitemap_index.xml</code>,
-                indexe films, séries, animés et épisodes, et détecte les fiches modifiées via{' '}
+                Explore <code className="font-mono text-xs text-slate-800">/sitemap.xml</code> et{' '}
+                <code className="font-mono text-xs text-slate-800">/sitemap_index.xml</code>, indexe films, séries et animés (1000+ ép.) via{' '}
                 <code className="font-mono text-xs text-slate-800">&lt;lastmod&gt;</code>.
               </p>
 
@@ -614,8 +614,7 @@ export function RobotsWorkspace({
                 <Play className="h-4 w-4 text-slate-400" aria-hidden="true" />
               </div>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Intercepte <code className="font-mono text-xs text-slate-800">/wp-json/coflix/v1/resolve</code> &amp;{' '}
-                <code className="font-mono text-xs text-slate-800">play</code>, parcourt les menus serveurs et bloque les pop-ups.
+                Parcourt les sélecteurs <code className="font-mono text-xs text-slate-800">&lt;select&gt;</code> et menus serveurs, détecte VO/VF/VOSTFR et bloque les pop-ups.
               </p>
 
               <div className="mt-4 space-y-3 border-t border-slate-100 pt-4 text-xs">
@@ -792,23 +791,23 @@ export function RobotsWorkspace({
       {/* Test unitaire sur un seul film */}
       <section className="rounded-xl border border-slate-200 bg-white p-6">
         <h2 className="font-display text-base font-semibold text-slate-900">
-          Test rapide sur une fiche film
+          Test rapide sur une fiche média
         </h2>
         <p className="mt-1 text-sm text-slate-600">
-          Validez le robot sur une URL <code className="font-mono text-xs">/film/...</code> avant de
-          lancer un traitement complet sur tout le sitemap.
+          Validez le robot sur une URL <code className="font-mono text-xs">/anime/...</code> ou{' '}
+          <code className="font-mono text-xs">/film/...</code> avant de lancer un traitement complet sur tout le sitemap.
         </p>
 
         <form onSubmit={handleTestSingle} className="mt-4 flex flex-col gap-3 sm:flex-row">
           <label htmlFor="single-movie-url" className="sr-only">
-            URL de la fiche film à tester
+            URL de la fiche média à tester
           </label>
           <input
             id="single-movie-url"
             type="url"
             value={singleUrl}
             onChange={(e) => setSingleUrl(e.target.value)}
-            placeholder="https://votre-source.example/film/titre-du-film/"
+            placeholder="https://votre-source.example/anime/nom/episode-01-vostfr/"
             className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
           />
           <button
@@ -816,7 +815,7 @@ export function RobotsWorkspace({
             disabled={singleLoading || isBusy || !singleUrl.trim()}
             className="rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
           >
-            {singleLoading ? 'Extraction...' : 'Tester ce film'}
+            {singleLoading ? 'Extraction...' : 'Tester cette fiche'}
           </button>
         </form>
 

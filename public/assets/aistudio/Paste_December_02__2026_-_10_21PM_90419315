@@ -1,0 +1,752 @@
+{
+  "inspector": "VidGrab AI Site Inspector v2",
+  "anonymized": true,
+  "eventsCount": 121,
+  "hostsLegend": {
+    "source1.test": "site_source",
+    "host1.test": "lecteur_ou_cdn",
+    "embed2-voe.test": "lecteur_ou_cdn",
+    "host3.test": "lecteur_ou_cdn",
+    "host4.test": "lecteur_ou_cdn",
+    "host5.test": "lecteur_ou_cdn",
+    "host6.test": "lecteur_ou_cdn",
+    "embed7-voe.test": "lecteur_ou_cdn",
+    "host8.test": "lecteur_ou_cdn",
+    "host9.test": "lecteur_ou_cdn",
+    "host10.test": "lecteur_ou_cdn",
+    "host11.test": "lecteur_ou_cdn",
+    "host12.test": "lecteur_ou_cdn",
+    "host13.test": "lecteur_ou_cdn",
+    "host14.test": "lecteur_ou_cdn",
+    "host15.test": "lecteur_ou_cdn",
+    "host16.test": "lecteur_ou_cdn",
+    "embed17-streamtape.test": "lecteur_ou_cdn",
+    "host18.test": "lecteur_ou_cdn",
+    "host19.test": "lecteur_ou_cdn",
+    "host20.test": "lecteur_ou_cdn",
+    "host21.test": "lecteur_ou_cdn"
+  },
+  "events": [
+    {
+      "time": "22:17:51.179",
+      "category": "SYS",
+      "summary": "Journal des actions réinitialisé"
+    },
+    {
+      "time": "22:17:56.710",
+      "category": "NAV",
+      "summary": "Navigation: https:\/\/source1.test\/"
+    },
+    {
+      "time": "22:17:56.933",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/source1.test\/wp-content\/themes\/madara\/js\/ajax.js?ver=6.7.2"
+    },
+    {
+      "time": "22:17:59.828",
+      "category": "DOM",
+      "summary": "Structure \/",
+      "details": "{\"reason\":\"page_finished\",\"path\":\"\/\",\"cf\":false,\"forms\":[{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"},{\"action\":\"\",\"method\":\"GET\",\"input\":\"\"},{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"}],\"selects\":[],\"linksCount\":106,\"linksSample\":[{\"text\":\"\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"ACCUEIL\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"LISTE\",\"href\":\"https:\/\/source1.test\/liste-danimes\/\"},{\"text\":\"NOUVEAU\",\"href\":\"https:\/\/source1.test\/nouveaux-ajouts\/\"},{\"text\":\"BIENTOT\",\"href\":\"https:\/\/source1.test\/prochainement\/\"}],\"iframes\":[],\"jsVars\":[]}"
+    },
+    {
+      "time": "22:17:59.853",
+      "category": "CLICK",
+      "summary": "Clic a \"Shin Tennis no Ouji-sama: U-17 WORLD CUP S2\"",
+      "details": "https:\/\/source1.test\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/"
+    },
+    {
+      "time": "22:18:01.035",
+      "category": "NAV",
+      "summary": "Navigation: https:\/\/source1.test\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/"
+    },
+    {
+      "time": "22:18:01.183",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host1.test\/embed\/bsNeADDQFD4?enablejsapi=1"
+    },
+    {
+      "time": "22:18:01.660",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/source1.test\/wp-admin\/admin-ajax.php"
+    },
+    {
+      "time": "22:18:03.786",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host1.test\/s\/_\/ytembeds\/_\/ss\/k=ytembeds.base.OM2I-56ZVCQ.L.W.O\/am=AAAAAEAAADg\/d=1\/br=1\/rs=AGKMywHez-NVztTREcUEpFcWSOSDqJagwg\/m=root,base"
+    },
+    {
+      "time": "22:18:04.012",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host1.test\/s\/_\/ytembeds\/_\/js\/k=ytembeds.base.en_US.b-WsZ-49wwk.2021.O\/am=AAAAAEAAADg\/d=1\/excm=base,root\/br=1\/rs=AGKMywEdUy62jozjMKAKjIcs775CfjejBg\/m=root,base"
+    },
+    {
+      "time": "22:18:04.012",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host1.test\/s\/player\/21c1f4b5\/player_embed_es6.vflset\/fr_FR\/base.js"
+    },
+    {
+      "time": "22:18:07.070",
+      "category": "NAV",
+      "summary": "Navigation: https:\/\/source1.test\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/"
+    },
+    {
+      "time": "22:18:07.099",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:08.547",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/source1.test\/wp-admin\/admin-ajax.php"
+    },
+    {
+      "time": "22:18:09.701",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed2-voe.test\/static\/most-replayed-v27.js?v=27"
+    },
+    {
+      "time": "22:18:12.301",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host3.test\/ajax\/libs\/jquery\/3.1.1\/jquery.min.js?_=1796239090945"
+    },
+    {
+      "time": "22:18:12.522",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:14.448",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:16.550",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:16.584",
+      "category": "DOM",
+      "summary": "Structure \/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/",
+      "details": "{\"reason\":\"page_finished\",\"path\":\"\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/\",\"cf\":false,\"forms\":[{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"},{\"action\":\"\",\"method\":\"GET\",\"input\":\"\"},{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"}],\"selects\":[{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]},{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]}],\"linksCount\":34,\"linksSample\":[{\"text\":\"\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"ACCUEIL\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"LISTE\",\"href\":\"https:\/\/source1.test\/liste-danimes\/\"},{\"text\":\"NOUVEAU\",\"href\":\"https:\/\/source1.test\/nouveaux-ajouts\/\"},{\"text\":\"BIENTOT\",\"href\":\"https:\/\/source1.test\/prochainement\/\"}],\"iframes\":[{\"id\":\"\",\"cls\":\"\",\"src\":\"https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html\"}],\"jsVars\":[]}"
+    },
+    {
+      "time": "22:18:18.653",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:18.775",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed2-voe.test\/static\/img\/buff.svg"
+    },
+    {
+      "time": "22:18:20.758",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:21.329",
+      "category": "SNIFF",
+      "summary": "Flux HLS capturé (480p)",
+      "details": "https:\/\/host4.test\/hls2\/03\/02963\/ktyk43qhuneb_l\/index-v1-a1.m3u8?t=<len:44>&s=1796239090&e=43200&v=&srv=box-1643-d1&i=0.4&sp=0&asn=37037"
+    },
+    {
+      "time": "22:18:22.577",
+      "category": "SNIFF",
+      "summary": "Flux HLS capturé (Auto)",
+      "details": "https:\/\/host4.test\/hls2\/03\/02963\/ktyk43qhuneb_l\/index-v1-a1.m3u8?t=<len:44>&s=1796239090&e=43200&v=&srv=box-1643-d1&i=0.4&sp=0&asn=37037"
+    },
+    {
+      "time": "22:18:22.850",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:24.028",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:24.275",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (video)",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:25.367",
+      "category": "CLICK",
+      "summary": "Clic select.selectpicker.host-select \"LECTEUR myTV LECTEUR MOON LECTEUR VOE LECTEUR Stape\"",
+      "details": "\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/"
+    },
+    {
+      "time": "22:18:26.349",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (video)",
+      "details": "https:\/\/embed2-voe.test\/embed-ktyk43qhuneb.html"
+    },
+    {
+      "time": "22:18:27.402",
+      "category": "SELECT",
+      "summary": "Select select.selectpicker.host-select -> \"LECTEUR MOON\" (4 choix)",
+      "details": "index=1 value=LECTEUR MOON"
+    },
+    {
+      "time": "22:18:27.427",
+      "category": "CLICK",
+      "summary": "Clic select.selectpicker.host-select \"LECTEUR myTV LECTEUR MOON LECTEUR VOE LECTEUR Stape\"",
+      "details": "\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/"
+    },
+    {
+      "time": "22:18:27.437",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:28.063",
+      "category": "DOM",
+      "summary": "Structure \/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/",
+      "details": "{\"reason\":\"after_select\",\"path\":\"\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/\",\"cf\":false,\"forms\":[{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"},{\"action\":\"\",\"method\":\"GET\",\"input\":\"\"},{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"}],\"selects\":[{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]},{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]}],\"linksCount\":34,\"linksSample\":[{\"text\":\"\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"ACCUEIL\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"LISTE\",\"href\":\"https:\/\/source1.test\/liste-danimes\/\"},{\"text\":\"NOUVEAU\",\"href\":\"https:\/\/source1.test\/nouveaux-ajouts\/\"},{\"text\":\"BIENTOT\",\"href\":\"https:\/\/source1.test\/prochainement\/\"}],\"iframes\":[{\"id\":\"\",\"cls\":\"\",\"src\":\"https:\/\/host5.test\/e\/8l4a2frxbb5c\"}],\"jsVars\":[]}"
+    },
+    {
+      "time": "22:18:34.026",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host5.test\/api\/videos\/8l4a2frxbb5c\/embed\/details"
+    },
+    {
+      "time": "22:18:34.365",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host5.test\/api\/videos\/8l4a2frxbb5c\/embed\/settings"
+    },
+    {
+      "time": "22:18:34.829",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:36.695",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host5.test\/api\/videos\/access\/challenge"
+    },
+    {
+      "time": "22:18:37.227",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host5.test\/api\/videos\/access\/attest"
+    },
+    {
+      "time": "22:18:37.627",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host5.test\/api\/videos\/8l4a2frxbb5c\/embed\/captcha"
+    },
+    {
+      "time": "22:18:38.559",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host5.test\/api\/videos\/8l4a2frxbb5c\/embed\/captcha\/verify"
+    },
+    {
+      "time": "22:18:38.999",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host5.test\/api\/videos\/8l4a2frxbb5c\/embed\/playback"
+    },
+    {
+      "time": "22:18:41.502",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:42.874",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (video)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:44.314",
+      "category": "SNIFF",
+      "summary": "Flux HLS capturé (1080p)",
+      "details": "https:\/\/host6.test\/hls2\/07\/12118\/8l4a2frxbb5c_x\/index-v1-a1.m3u8?t=<len:43>&s=1796239120&e=10800&f=60590049&srv=1065&asn=&sp=5500&p=0"
+    },
+    {
+      "time": "22:18:44.977",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:47.073",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:49.174",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:51.271",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:53.372",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:55.472",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:57.305",
+      "category": "SNIFF",
+      "summary": "Flux HLS capturé (Auto)",
+      "details": "https:\/\/host6.test\/hls2\/07\/12118\/8l4a2frxbb5c_x\/index-v1-a1.m3u8?t=<len:43>&s=1796239120&e=10800&f=60590049&srv=1065&asn=&sp=5500&p=0"
+    },
+    {
+      "time": "22:18:57.576",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:18:59.671",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:19:00.747",
+      "category": "CLICK",
+      "summary": "Clic select.selectpicker.host-select \"LECTEUR myTV LECTEUR MOON LECTEUR VOE LECTEUR Stape\"",
+      "details": "\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/"
+    },
+    {
+      "time": "22:19:01.772",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host5.test\/e\/8l4a2frxbb5c"
+    },
+    {
+      "time": "22:19:02.041",
+      "category": "SELECT",
+      "summary": "Select select.selectpicker.host-select -> \"LECTEUR VOE\" (4 choix)",
+      "details": "index=2 value=LECTEUR VOE"
+    },
+    {
+      "time": "22:19:02.063",
+      "category": "CLICK",
+      "summary": "Clic select.selectpicker.host-select \"LECTEUR myTV LECTEUR MOON LECTEUR VOE LECTEUR Stape\"",
+      "details": "\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/"
+    },
+    {
+      "time": "22:19:02.074",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed7-voe.test\/e\/ntrkbkl3hlir"
+    },
+    {
+      "time": "22:19:02.700",
+      "category": "DOM",
+      "summary": "Structure \/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/",
+      "details": "{\"reason\":\"after_select\",\"path\":\"\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/\",\"cf\":false,\"forms\":[{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"},{\"action\":\"\",\"method\":\"GET\",\"input\":\"\"},{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"}],\"selects\":[{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]},{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]}],\"linksCount\":34,\"linksSample\":[{\"text\":\"\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"ACCUEIL\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"LISTE\",\"href\":\"https:\/\/source1.test\/liste-danimes\/\"},{\"text\":\"NOUVEAU\",\"href\":\"https:\/\/source1.test\/nouveaux-ajouts\/\"},{\"text\":\"BIENTOT\",\"href\":\"https:\/\/source1.test\/prochainement\/\"}],\"iframes\":[{\"id\":\"\",\"cls\":\"\",\"src\":\"https:\/\/embed7-voe.test\/e\/ntrkbkl3hlir\"}],\"jsVars\":[]}"
+    },
+    {
+      "time": "22:19:13.032",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host8.test\/e\/ntrkbkl3hlir"
+    },
+    {
+      "time": "22:19:14.624",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host3.test\/ajax\/libs\/jquery\/3.7.1\/jquery.min.js"
+    },
+    {
+      "time": "22:19:15.263",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host3.test\/ajax\/libs\/bootstrap\/5.3.3\/js\/bootstrap.bundle.min.js"
+    },
+    {
+      "time": "22:19:16.430",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host3.test\/ajax\/libs\/vanilla-lazyload\/10.17.0\/lazyload.min.js"
+    },
+    {
+      "time": "22:19:17.080",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host8.test\/e\/ntrkbkl3hlir"
+    },
+    {
+      "time": "22:19:19.182",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host8.test\/e\/ntrkbkl3hlir"
+    },
+    {
+      "time": "22:19:19.473",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host9.test\/utils\/xapi\/multi-sync.html?p=19564_2&endpoint=us-east&gdpr=0"
+    },
+    {
+      "time": "22:19:19.484",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host10.test\/?gdpr=0&gdpr_consent=null&us_privacy=null&r=<len:153>"
+    },
+    {
+      "time": "22:19:19.489",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host11.test\/api\/sync?callerId=6&nwid=3630&gdpr=0&gdpr_consent=null&url=<len:118>"
+    },
+    {
+      "time": "22:19:19.502",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host12.test\/AdServer\/js\/user_sync.html?p=156592&predirect=<len:146>&gdpr=0"
+    },
+    {
+      "time": "22:19:19.504",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host13.test\/api\/1.0\/id5-api.js"
+    },
+    {
+      "time": "22:19:19.506",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host14.test\/sync-iframe?gdpr=0&gdpr_consent=null&redirect=<len:126>"
+    },
+    {
+      "time": "22:19:19.506",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host15.test\/getuid\/12991?gdpr=0&gdpr_consent=null&us_privacy=null&r=<len:145>"
+    },
+    {
+      "time": "22:19:21.285",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host8.test\/e\/ntrkbkl3hlir"
+    },
+    {
+      "time": "22:19:21.300",
+      "category": "SNIFF",
+      "summary": "Flux HLS capturé (720p)",
+      "details": "https:\/\/host16.test\/engine\/hls2\/01\/18375\/ntrkbkl3hlir_,n,.urlset\/index-v1-a1.m3u8?t=<len:43>&s=1796239155&e=14400&f=91879131&node=<len:44>&i=0.1&sp=2500&asn=37037&q=n&rq=<len:40>"
+    },
+    {
+      "time": "22:19:23.396",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/host8.test\/e\/ntrkbkl3hlir"
+    },
+    {
+      "time": "22:19:23.954",
+      "category": "CLICK",
+      "summary": "Clic select.selectpicker.host-select \"LECTEUR myTV LECTEUR MOON LECTEUR VOE LECTEUR Stape\"",
+      "details": "\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/"
+    },
+    {
+      "time": "22:19:24.088",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (video)",
+      "details": "https:\/\/host8.test\/e\/ntrkbkl3hlir"
+    },
+    {
+      "time": "22:19:25.034",
+      "category": "SELECT",
+      "summary": "Select select.selectpicker.host-select -> \"LECTEUR Stape\" (4 choix)",
+      "details": "index=3 value=LECTEUR Stape"
+    },
+    {
+      "time": "22:19:25.087",
+      "category": "CLICK",
+      "summary": "Clic select.selectpicker.host-select \"LECTEUR myTV LECTEUR MOON LECTEUR VOE LECTEUR Stape\"",
+      "details": "\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/"
+    },
+    {
+      "time": "22:19:25.095",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed17-streamtape.test\/e\/A2eQxk88W6tXRpW"
+    },
+    {
+      "time": "22:19:25.688",
+      "category": "DOM",
+      "summary": "Structure \/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/",
+      "details": "{\"reason\":\"after_select\",\"path\":\"\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-01-vostfr\/\",\"cf\":false,\"forms\":[{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"},{\"action\":\"\",\"method\":\"GET\",\"input\":\"\"},{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"}],\"selects\":[{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]},{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]}],\"linksCount\":34,\"linksSample\":[{\"text\":\"\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"ACCUEIL\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"LISTE\",\"href\":\"https:\/\/source1.test\/liste-danimes\/\"},{\"text\":\"NOUVEAU\",\"href\":\"https:\/\/source1.test\/nouveaux-ajouts\/\"},{\"text\":\"BIENTOT\",\"href\":\"https:\/\/source1.test\/prochainement\/\"}],\"iframes\":[{\"id\":\"\",\"cls\":\"\",\"src\":\"https:\/\/embed17-streamtape.test\/e\/A2eQxk88W6tXRpW\"}],\"jsVars\":[]}"
+    },
+    {
+      "time": "22:19:35.599",
+      "category": "SNIFF",
+      "summary": "Flux HLS capturé (Auto)",
+      "details": "https:\/\/host16.test\/engine\/hls2\/01\/18375\/ntrkbkl3hlir_,n,.urlset\/index-v1-a1.m3u8?t=<len:43>&s=1796239155&e=14400&f=91879131&node=<len:44>&i=0.1&sp=2500&asn=37037&q=n&rq=<len:40>"
+    },
+    {
+      "time": "22:19:36.120",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed17-streamtape.test\/e\/A2eQxk88W6tXRpW"
+    },
+    {
+      "time": "22:19:36.212",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host18.test\/sub\/RE1ZbVe"
+    },
+    {
+      "time": "22:19:36.320",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host19.test\/sub\/fJKjbg7Qps"
+    },
+    {
+      "time": "22:19:37.035",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/google.com\/recaptcha\/api2\/anchor?ar=1&k=<len:40>&co=aHR0cHM6Ly9zdHJlYW10YXBlLmNvbTo0NDM.&hl=fr&v=DqDoLJqJmjhqr0vRwNZ2MCHA&size=invisible&anchor-ms=20000&execute-ms=30000&ovv=CADq00gF&cb=fhi4agt2wbai"
+    },
+    {
+      "time": "22:19:38.205",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host18.test\/sub\/DbxZM3d"
+    },
+    {
+      "time": "22:19:38.214",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed17-streamtape.test\/e\/A2eQxk88W6tXRpW"
+    },
+    {
+      "time": "22:19:39.611",
+      "category": "SNIFF",
+      "summary": "Flux MP4 capturé (Auto)",
+      "details": "https:\/\/embed17-streamtape.test\/get_video?id=A2eQxk88W6tXRpW&expires=<len:10>&ip=F0OQKRIZKxSHDN&token=<len:12>&stream=1"
+    },
+    {
+      "time": "22:19:40.212",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host18.test\/sub\/31KJb9y"
+    },
+    {
+      "time": "22:19:40.465",
+      "category": "SNIFF",
+      "summary": "Flux MP4 capturé (Auto)",
+      "details": "https:\/\/host20.test\/radosgw\/A2eQxk88W6tXRpW\/Eu8H65W4w4NP3Ja9wOBm901WFCfRThVRjirmWrd94EBVuqghFi7DTnPRG6oSXLFWuWH5ddc9nbxqQLtJbAIqf3VfMiCWVy3KdrL-dzGaHrXcLkt0-jQFSQ3BrlMJyhOd5PDc3nhvKyMrMD5EKY61f3OyZMGMHqB1L0SH67kEfq-Uqg7OWg6xl0SvI0PN7H71f_dSroCMf6nvh3v5H91jCGkv7x5xd_RknZ1LyMv4VGMpeaXNlVKKhueJlotXBAaYotz5aYk2U5wYxveYE3RTEHPBziqUWCkSaVBn1YVnqYFnPgNnXK2fg7k06rQGw2GL9gDKaA7vOZEM_j0T\/Shin+Tennis+no+Ouji+sama+U+17+WORLD+CUP+-+01+VOSTFR.mp4?stream=1"
+    },
+    {
+      "time": "22:19:40.935",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (video)",
+      "details": "https:\/\/embed17-streamtape.test\/e\/A2eQxk88W6tXRpW"
+    },
+    {
+      "time": "22:19:41.964",
+      "category": "CLICK",
+      "summary": "Clic a.btn.next_page \"Next\"",
+      "details": "https:\/\/source1.test\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-02-vostfr\/"
+    },
+    {
+      "time": "22:19:42.763",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (video)",
+      "details": "https:\/\/embed17-streamtape.test\/e\/A2eQxk88W6tXRpW"
+    },
+    {
+      "time": "22:19:42.923",
+      "category": "DOM",
+      "summary": "Structure \/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-02-vostfr\/",
+      "details": "{\"reason\":\"page_finished\",\"path\":\"\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-02-vostfr\/\",\"cf\":false,\"forms\":[{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"},{\"action\":\"\",\"method\":\"GET\",\"input\":\"\"},{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"}],\"selects\":[{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]},{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]}],\"linksCount\":34,\"linksSample\":[{\"text\":\"\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"ACCUEIL\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"LISTE\",\"href\":\"https:\/\/source1.test\/liste-danimes\/\"},{\"text\":\"NOUVEAU\",\"href\":\"https:\/\/source1.test\/nouveaux-ajouts\/\"},{\"text\":\"BIENTOT\",\"href\":\"https:\/\/source1.test\/prochainement\/\"}],\"iframes\":[{\"id\":\"\",\"cls\":\"\",\"src\":\"https:\/\/embed17-streamtape.test\/e\/A2eQxk88W6tXRpW\"}],\"jsVars\":[]}"
+    },
+    {
+      "time": "22:19:44.211",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host18.test\/sub\/31KJb9y"
+    },
+    {
+      "time": "22:19:44.862",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (video)",
+      "details": "https:\/\/embed17-streamtape.test\/e\/A2eQxk88W6tXRpW"
+    },
+    {
+      "time": "22:19:45.056",
+      "category": "NAV",
+      "summary": "Navigation: https:\/\/source1.test\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-02-vostfr\/"
+    },
+    {
+      "time": "22:19:45.120",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:19:45.536",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/source1.test\/wp-admin\/admin-ajax.php"
+    },
+    {
+      "time": "22:19:45.723",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed2-voe.test\/static\/most-replayed-v27.js?v=27"
+    },
+    {
+      "time": "22:19:45.753",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:19:46.099",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/host3.test\/ajax\/libs\/jquery\/3.1.1\/jquery.min.js?_=1796239185559"
+    },
+    {
+      "time": "22:19:47.638",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:19:48.285",
+      "category": "API",
+      "summary": "Requête sous-ressource",
+      "details": "https:\/\/embed2-voe.test\/static\/img\/buff.svg"
+    },
+    {
+      "time": "22:19:49.735",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:19:51.835",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:19:53.934",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:19:56.034",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:19:57.455",
+      "category": "DOM",
+      "summary": "Structure \/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-02-vostfr\/",
+      "details": "{\"reason\":\"page_finished\",\"path\":\"\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-02-vostfr\/\",\"cf\":false,\"forms\":[{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"},{\"action\":\"\",\"method\":\"GET\",\"input\":\"\"},{\"action\":\"#\",\"method\":\"GET\",\"input\":\"input[name=\\\"phrase\\\"].orig\"}],\"selects\":[{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]},{\"selector\":\"select.selectpicker.host-select\",\"count\":4,\"sample\":[\"LECTEUR myTV\",\"LECTEUR MOON\",\"LECTEUR VOE\",\"LECTEUR Stape\"]},{\"selector\":\"select.c-selectpicker.selectpicker_chapter\",\"count\":10,\"sample\":[\"10\",\"09\",\"08\",\"07\"]}],\"linksCount\":36,\"linksSample\":[{\"text\":\"\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"ACCUEIL\",\"href\":\"https:\/\/source1.test\/\"},{\"text\":\"LISTE\",\"href\":\"https:\/\/source1.test\/liste-danimes\/\"},{\"text\":\"NOUVEAU\",\"href\":\"https:\/\/source1.test\/nouveaux-ajouts\/\"},{\"text\":\"BIENTOT\",\"href\":\"https:\/\/source1.test\/prochainement\/\"}],\"iframes\":[{\"id\":\"\",\"cls\":\"\",\"src\":\"https:\/\/embed2-voe.test\/embed-u851e8exk02z.html\"}],\"jsVars\":[]}"
+    },
+    {
+      "time": "22:19:58.135",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:19:58.954",
+      "category": "CLICK",
+      "summary": "Clic select.selectpicker.host-select \"LECTEUR myTV LECTEUR MOON LECTEUR VOE LECTEUR Stape\"",
+      "details": "\/anime\/the-prince-of-tennis-ii-u-17-world-cup-s2\/shin-tennis-no-ouji-sama-u-17-world-cup-s2-02-vostfr\/"
+    },
+    {
+      "time": "22:20:00.234",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:20:01.294",
+      "category": "SNIFF",
+      "summary": "Flux HLS capturé (480p)",
+      "details": "https:\/\/host21.test\/hls2\/01\/02980\/u851e8exk02z_l\/index-v1-a1.m3u8?t=<len:44>&s=1796239186&e=43200&v=&srv=b-box-y-1&i=0.4&sp=0&asn=37037"
+    },
+    {
+      "time": "22:20:02.083",
+      "category": "SNIFF",
+      "summary": "Flux HLS capturé (Auto)",
+      "details": "https:\/\/host21.test\/hls2\/01\/02980\/u851e8exk02z_l\/index-v1-a1.m3u8?t=<len:44>&s=1796239186&e=43200&v=&srv=b-box-y-1&i=0.4&sp=0&asn=37037"
+    },
+    {
+      "time": "22:20:02.357",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:20:04.432",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:20:06.534",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:20:08.640",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    },
+    {
+      "time": "22:20:11.236",
+      "category": "IFRAME",
+      "summary": "Lecteur play_ready (btn)",
+      "details": "https:\/\/embed2-voe.test\/embed-u851e8exk02z.html"
+    }
+  ]
+}

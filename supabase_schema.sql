@@ -48,3 +48,11 @@ CREATE INDEX IF NOT EXISTS idx_films_media_type ON public.films(media_type);
 CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON public.films(cle_tri);
 CREATE INDEX IF NOT EXISTS idx_lecteurs_film_id ON public.lecteurs(film_id);
 CREATE INDEX IF NOT EXISTS idx_lecteurs_statut ON public.lecteurs(statut);
+
+-- Droits requis pour la clé serveur (SUPABASE_SERVICE_ROLE_KEY)
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.films TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.lecteurs TO service_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
+NOTIFY pgrst, 'reload schema';
+

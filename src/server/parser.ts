@@ -175,17 +175,83 @@ const SITEMAP_ALLOW_TOKENS = [
   'anime-sitemap',
   'episodes-sitemap',
   'episode-sitemap',
+  'wp-manga-sitemap',
+  'manga-sitemap',
+  'chapter-sitemap',
+  'post-sitemap',
+  'posts-sitemap',
 ];
 
 const SITEMAP_DENY_TOKENS = [
   'page-sitemap',
   'category-sitemap',
   'post_tag-sitemap',
+  'tag-sitemap',
   'author-sitemap',
   'genre-sitemap',
   'actor-sitemap',
   'director-sitemap',
+  'wp-manga-genre',
+  'wp-manga-tag',
+  'wp-manga-author',
+  'wp-manga-artist',
+  'wp-manga-release',
+  'wp-taxonomy',
+  'wp-users',
 ];
+
+const NON_MEDIA_PATH_SLUGS = new Set([
+  '',
+  'movies',
+  'movie',
+  'films',
+  'film',
+  'series',
+  'serie',
+  'animes',
+  'anime',
+  'episodes',
+  'episode',
+  'liste-danimes',
+  'nouveaux-ajouts',
+  'prochainement',
+  'contact',
+  'dmca',
+  'accueil',
+]);
+
+export function isExtractableMediaUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const segments = parsed.pathname
+      .toLowerCase()
+      .split('/')
+      .filter(Boolean);
+    if (segments.length === 0) return false;
+    if (segments.length === 1 && NON_MEDIA_PATH_SLUGS.has(segments[0])) {
+      return false;
+    }
+    const first = segments[0];
+    if (
+      first === 'category' ||
+      first === 'genre' ||
+      first === 'tag' ||
+      first === 'author' ||
+      first === 'page' ||
+      first === 'wp-content' ||
+      first === 'wp-admin' ||
+      first === 'wp-json' ||
+      first === 'liste-danimes' ||
+      first === 'nouveaux-ajouts' ||
+      first === 'prochainement'
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function normalizeBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
@@ -261,21 +327,24 @@ export function sanitizeServerCookie(rawCookie: string | undefined): string | nu
 
 export function parseSitemapIndex(xmlText: string): string[] {
   const $ = cheerio.load(xmlText, { xmlMode: true });
-  const results: string[] = [];
+  const preferred: string[] = [];
+  const fallback: string[] = [];
   const seen = new Set<string>();
 
   $('sitemap > loc, sitemap loc').each((_, el) => {
     const loc = $(el).text().trim();
     if (!loc || seen.has(loc)) return;
+    seen.add(loc);
     const lower = loc.toLowerCase();
     if (SITEMAP_DENY_TOKENS.some((deny) => lower.includes(deny))) return;
     if (SITEMAP_ALLOW_TOKENS.some((allow) => lower.includes(allow))) {
-      seen.add(loc);
-      results.push(loc);
+      preferred.push(loc);
+    } else {
+      fallback.push(loc);
     }
   });
 
-  return results;
+  return preferred.length > 0 ? preferred : fallback;
 }
 
 export function parseMovieSitemap(xmlText: string): SitemapEntry[] {
@@ -286,6 +355,7 @@ export function parseMovieSitemap(xmlText: string): SitemapEntry[] {
   $('url').each((_, el) => {
     const loc = $(el).find('loc').first().text().trim();
     if (!loc || seen.has(loc)) return;
+    if (!isExtractableMediaUrl(loc)) return;
     const lastmodRaw = $(el).find('lastmod').first().text().trim();
     seen.add(loc);
     entries.push({
@@ -369,10 +439,10 @@ function cleanRawTitleBase(rawTitle: string): string {
   let title = (rawTitle || '').replace(/\s+/g, ' ').trim();
   // Retirer préfixes SEO courants ("Regarder ... en streaming")
   title = title.replace(/^regarder\s+/i, '');
-  // Retirer suffixes de site ("| SiteName", "— SiteName", "- Streaming VF gratuit")
+  // Retirer suffixes de site ("| SiteName", "— SiteName", "- Streaming VF gratuit", "- Voiranime")
   title = title.replace(/\s+\|\s+[^|]+$/, '');
   title = title.replace(
-    /\s+[-–—]\s*(?:streaming|vf|vostfr|hd|gratuit|coflix|voirfilm|episode|saison\s+\d+).*$/i,
+    /\s+[-–—]\s*(?:streaming|vf|vostfr|hd|gratuit|coflix|voirfilm|voiranime|episode|saison\s+\d+).*$/i,
     '',
   );
   // Retirer mentions entre crochets ou parenthèses de langue/qualité
@@ -389,22 +459,39 @@ export function classifyAndNormalizeMedia(params: {
   url: string;
   mediaHint?: MediaType | null;
   yearHint?: number | null;
+  episodeHint?: number | null;
 }): NormalizedMediaMetadata {
   const urlLower = (params.url || '').toLowerCase();
   const titleNorm = cleanRawTitleBase(params.rawTitle || '');
 
-  // 1. Détection saison / épisode depuis le titre puis l'URL
+  // Extraire segments de chemin pour reconnaître les URLs d'épisodes Madara (/anime/series-slug/ep-slug/)
+  let pathSegments: string[] = [];
+  try {
+    pathSegments = new URL(params.url, 'https://placeholder.local').pathname
+      .toLowerCase()
+      .split('/')
+      .filter(Boolean);
+  } catch {
+    pathSegments = [];
+  }
+  const lastSegment = pathSegments[pathSegments.length - 1] || '';
+  const seriesSegment = pathSegments.length >= 3 ? pathSegments[1] : '';
+
+  // 1. Détection saison / épisode depuis le titre, l'URL ou episodeHint
   let saison: number | null = null;
   let episode: number | null = null;
 
   const titleSxEy = titleNorm.match(
-    /(?:^|[\s\-–—:|])S(\d{1,2})\s*(?:[-·\s]*E|[·\s]*[ÉE]p\.?\s*|x)(\d{1,3})\b/i,
+    /(?:^|[\s\-–—:|])S(\d{1,2})\s*(?:[-·\s]*E|[·\s]*[ÉE]p\.?\s*|x)(\d{1,4})\b/i,
   );
-  const title1x8 = titleNorm.match(/(?:^|[\s\-–—:|])(\d{1,2})x(\d{1,3})\b/i);
+  const title1x8 = titleNorm.match(/(?:^|[\s\-–—:|])(\d{1,2})x(\d{1,4})\b/i);
   const titleSaisonEp = titleNorm.match(
-    /\bsaison\s*(\d{1,2})\s*[-·,/\s]*[ée]pisode\s*(\d{1,3})\b/i,
+    /\bsaison\s*(\d{1,2})\s*[-·,/\s]*[ée]pisode\s*(\d{1,4})\b/i,
   );
-  const titleEpOnly = titleNorm.match(/\b[ée]pisode\s*(\d{1,3})\b/i);
+  const titleEpOnly = titleNorm.match(/\b(?:[ée]pisode|[ée]p\.?)\s*(\d{1,4})\b/i);
+  const titleDashEp = titleNorm.match(
+    /\s[-–—:]\s*(\d{1,4})(?:\s+(?:VOSTFR|VOST|SUBFRENCH|TRUEFRENCH|FRENCH|VFQ|VFF|VF|VO|MULTI))?\s*$/i,
+  );
 
   if (titleSxEy) {
     saison = Number(titleSxEy[1]);
@@ -418,10 +505,27 @@ export function classifyAndNormalizeMedia(params: {
   } else if (titleEpOnly) {
     saison = 1;
     episode = Number(titleEpOnly[1]);
-  } else {
-    const urlSxEy = urlLower.match(/[-_/]s(\d{1,2})e(\d{1,3})(?:[-_/]|$)/i);
-    const urlSaisonEp = urlLower.match(/saison-(\d{1,2})[-_/]episode-(\d{1,3})/i);
-    const urlEpOnly = urlLower.match(/[-_/]episode-(\d{1,3})(?:[-_/]|$)/i);
+  } else if (titleDashEp) {
+    const epNum = Number(titleDashEp[1]);
+    if (epNum >= 1 && epNum <= 5000 && !(epNum >= 1950 && epNum <= 2035 && pathSegments.length < 3)) {
+      saison = 1;
+      episode = epNum;
+    }
+  }
+
+  if (episode === null) {
+    const urlSxEy = urlLower.match(/[-_/]s(\d{1,2})e(\d{1,4})(?:[-_/]|$)/i);
+    const urlSaisonEp = urlLower.match(/saison-(\d{1,2})[-_/]episode-(\d{1,4})/i);
+    const urlEpOnly = urlLower.match(/[-_/]episode-(\d{1,4})(?:[-_/]|$)/i);
+    // Format Madara / Voiranime : /anime/<serie>/<ep>-01-vostfr/ ou .../one-piece-1085-vo/
+    const urlMadaraWithLang = lastSegment.match(
+      /-(\d{1,4})-(?:vostfr|vost|subfrench|truefrench|french|vfq|vff|vf|vo|multi)$/i,
+    );
+    const urlMadaraNestedNum =
+      pathSegments.length >= 3 && (pathSegments[0] === 'anime' || pathSegments[0] === 'animes' || pathSegments[0] === 'serie' || pathSegments[0] === 'series')
+        ? lastSegment.match(/-(\d{1,4})$/)
+        : null;
+
     if (urlSxEy) {
       saison = Number(urlSxEy[1]);
       episode = Number(urlSxEy[2]);
@@ -431,6 +535,34 @@ export function classifyAndNormalizeMedia(params: {
     } else if (urlEpOnly) {
       saison = 1;
       episode = Number(urlEpOnly[1]);
+    } else if (urlMadaraWithLang) {
+      saison = 1;
+      episode = Number(urlMadaraWithLang[1]);
+    } else if (urlMadaraNestedNum) {
+      const candidateEp = Number(urlMadaraNestedNum[1]);
+      if (candidateEp >= 1 && candidateEp <= 5000) {
+        saison = 1;
+        episode = candidateEp;
+      }
+    } else if (params.episodeHint != null && params.episodeHint > 0) {
+      saison = 1;
+      episode = params.episodeHint;
+    }
+  }
+
+  // Affiner la saison si le titre ou le slug de série contient explicitement S2 / Saison 2 (et saison === 1 par défaut)
+  if (episode !== null && (saison === null || saison === 1)) {
+    const explicitSeasonTitle = titleNorm.match(/\b(?:saison|season)\s*(\d{1,2})\b|\bS(\d{1,2})\b/i);
+    const explicitSeasonSlug = (seriesSegment || urlLower).match(/(?:^|[-_/])(?:saison-?|s)(\d{1,2})(?:[-_/]|$)/i);
+    const detectedSeason = explicitSeasonTitle
+      ? Number(explicitSeasonTitle[1] || explicitSeasonTitle[2])
+      : explicitSeasonSlug
+        ? Number(explicitSeasonSlug[1])
+        : null;
+    if (detectedSeason && detectedSeason >= 1 && detectedSeason <= 99) {
+      saison = detectedSeason;
+    } else if (saison === null) {
+      saison = 1;
     }
   }
 
@@ -440,9 +572,15 @@ export function classifyAndNormalizeMedia(params: {
     const yearMatch = titleNorm.match(/\((\d{4})\)|\b((?:19|20)\d{2})\b/);
     if (yearMatch) {
       const candidate = Number(yearMatch[1] || yearMatch[2]);
-      if (candidate >= 1900 && candidate <= 2100) {
+      if (candidate >= 1900 && candidate <= 2100 && candidate !== episode) {
         annee = candidate;
       }
+    }
+  }
+  if (annee == null && seriesSegment) {
+    const slugYear = seriesSegment.match(/(?:^|-)((?:19|20)\d{2})(?:-|$)/);
+    if (slugYear) {
+      annee = Number(slugYear[1]);
     }
   }
 
@@ -472,12 +610,16 @@ export function classifyAndNormalizeMedia(params: {
     media_type = 'film';
   }
 
-  // 4. Nettoyage du titre de base (sans SxxExx, sans année, sans séparateurs pendants)
+  // 4. Nettoyage du titre de base (sans SxxExx, sans N° épisode final, sans année, sans langue finale)
   let baseTitle = titleNorm
-    .replace(/(?:[-–—:|·\s]*)\bS\d{1,2}\s*(?:[-·\s]*E|[·\s]*[ÉE]p\.?\s*|x)\d{1,3}\b.*$/i, '')
-    .replace(/(?:[-–—:|·\s]*)\b\d{1,2}x\d{1,3}\b.*$/i, '')
+    .replace(/(?:[-–—:|·\s]*)\bS\d{1,2}\s*(?:[-·\s]*E|[·\s]*[ÉE]p\.?\s*|x)\d{1,4}\b.*$/i, '')
+    .replace(/(?:[-–—:|·\s]*)\b\d{1,2}x\d{1,4}\b.*$/i, '')
     .replace(/(?:[-–—:|·\s]*)\bsaison\s*\d{1,2}\b.*$/i, '')
-    .replace(/(?:[-–—:|·\s]*)\b[ée]pisode\s*\d{1,3}\b.*$/i, '')
+    .replace(/(?:[-–—:|·\s]*)\b(?:[ée]pisode|[ée]p\.?)\s*\d{1,4}\b.*$/i, '')
+    .replace(/\s[-–—:]\s*\d{1,4}(?:\s+(?:VOSTFR|VOST|SUBFRENCH|TRUEFRENCH|FRENCH|VFQ|VFF|VF|VO|MULTI))?\s*$/i, '')
+    .replace(/\s+(?:VOSTFR|VOST|SUBFRENCH|TRUEFRENCH|FRENCH|VFQ|VFF|VF|VO|MULTI)\s*$/i, '')
+    .replace(/(?:[-–—:|·\s]+)\bS\d{1,2}\b\s*$/i, '')
+    .replace(/\s+\bS\d{1,2}\b\s*$/i, '')
     .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, '')
     .replace(/[-–—:|·\s]+$/, '')
     .replace(/\s+/g, ' ')
@@ -517,7 +659,7 @@ export function classifyAndNormalizeMedia(params: {
 
   const typeRank = media_type === 'film' ? '1_film' : media_type === 'serie' ? '2_serie' : '3_anime';
   const sPad = String(saison ?? 0).padStart(3, '0');
-  const ePad = String(episode ?? 0).padStart(3, '0');
+  const ePad = String(episode ?? 0).padStart(4, '0');
   const yPad = String(annee ?? 0).padStart(4, '0');
   const cle_tri = `${typeRank}|${baseSlug}|${sPad}|${ePad}|${yPad}`;
 
@@ -552,11 +694,18 @@ export function normalizePlayerInfo(params: {
   rawServerLabel: string;
   rawItemLabel?: string;
   urlIframe: string;
+  fallbackLang?: string | null;
 }): NormalizedPlayerInfo {
   const combinedRaw = `${params.rawServerLabel || ''} ${params.rawItemLabel || ''}`
     .replace(/\s+/g, ' ')
     .trim();
-  const langue = normalizeLanguage(combinedRaw);
+  const detectedLang = normalizeLanguage(combinedRaw);
+  const langue =
+    detectedLang !== 'Inconnue'
+      ? detectedLang
+      : params.fallbackLang && params.fallbackLang !== 'Inconnue'
+        ? normalizeLanguage(params.fallbackLang)
+        : 'Inconnue';
 
   // Nettoyer le nom de serveur (retirer les compteurs UI collés, ex: "Serveur 1 3" -> "Serveur 1")
   const cleanedServer = (params.rawServerLabel || '')
@@ -744,6 +893,9 @@ const IGNORED_IFRAME_HOSTS = [
   'recaptcha.net',
   'gstatic.com',
   'facebook.com',
+  'youtube.com',
+  'youtube-nocookie.com',
+  'youtu.be',
 ];
 
 export function isIgnoredIframeUrl(rawUrl: string): boolean {

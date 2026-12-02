@@ -237,9 +237,11 @@ export class MovieStorage {
       CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON films(cle_tri);
     `);
 
-    // Backfill normalisé des fiches existantes sans cle_tri / slug
+    // Backfill normalisé des fiches existantes sans cle_tri / slug ou avec ancien padding 3 chiffres
     const unnormalizedFilms = this.db
-      .prepare("SELECT id, titre, url_source, annee FROM films WHERE cle_tri IS NULL OR cle_tri = '' OR slug IS NULL OR slug = ''")
+      .prepare(
+        "SELECT id, titre, url_source, annee FROM films WHERE cle_tri IS NULL OR cle_tri = '' OR slug IS NULL OR slug = '' OR cle_tri GLOB '*|*|???|???|????'",
+      )
       .all() as Array<{ id: number; titre: string; url_source: string; annee: number | null }>;
 
     if (unnormalizedFilms.length > 0) {
@@ -564,7 +566,7 @@ export class MovieStorage {
     }
     try {
       const filmsResp = await fetch(
-        `${this.supabaseUrl}/rest/v1/films?select=id,media_type,titre,titre_serie,saison,episode,code_episode,annee,slug,cle_tri,tmdb_id,url_source,lastmod,date_ajout&order=id.asc&limit=5000`,
+        `${this.supabaseUrl}/rest/v1/films?select=id,media_type,titre,titre_serie,saison,episode,code_episode,annee,slug,cle_tri,tmdb_id,url_source,lastmod,date_ajout&order=id.asc&limit=10000`,
         { headers: this.supabaseHeaders() },
       );
       if (!filmsResp.ok) {
@@ -592,7 +594,7 @@ export class MovieStorage {
       }>;
 
       const lectResp = await fetch(
-        `${this.supabaseUrl}/rest/v1/lecteurs?select=film_id,nom_serveur,fournisseur,langue,url_iframe,statut&order=id.asc&limit=20000`,
+        `${this.supabaseUrl}/rest/v1/lecteurs?select=film_id,nom_serveur,fournisseur,langue,url_iframe,statut&order=id.asc&limit=50000`,
         { headers: this.supabaseHeaders() },
       );
       const remoteLecteurs = lectResp.ok
