@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: mediaindex-robots
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npx playwright-core install chromium && npm run build
+    startCommand: NODE_ENV=production node server.ts
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SOURCE_BASE_URL
+        sync: false
+      - key: SOURCE_COOKIE
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

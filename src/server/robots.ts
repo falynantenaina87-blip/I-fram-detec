@@ -1,0 +1,1103 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import * as cheerio from 'cheerio';
+import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright-core';
+import type { MovieStorage, PlayerUpsertInput } from './db.ts';
+import {
+  detectLanguage,
+  evaluateDeadLinkResponse,
+  extractIframeFromPayload,
+  extractTmdbIdFromUrl,
+  isContainerIframeUrl,
+  isIgnoredIframeUrl,
+  normalizeBaseUrl,
+  parseCookiesForOrigin,
+  parseMovieSitemap,
+  parseSitemapIndex,
+  sanitizeServerCookie,
+  validatePublicHttpUrl,
+  type SitemapEntry,
+} from './parser.ts';
+
+const USER_AGENTS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+];
+
+export interface RobotRuntimeConfig {
+  sourceConfigured: boolean;
+  sourceHost: string | null;
+  cookieConfigured: boolean;
+  cookieCount: number;
+  supabaseConfigured: boolean;
+  chromiumAvailable: boolean;
+}
+
+export interface BatchScrapeOptions {
+  engineMode: 'playwright' | 'http';
+  verifyDeadLinks: boolean;
+  forceRescan: boolean;
+  delayMinSec: number;
+  delayMaxSec: number;
+}
+
+export interface RobotStatusSnapshot {
+  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check';
+  status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
+  current: number;
+  total: number;
+  skipped: number;
+  errors: number;
+  playersSaved: number;
+  deadDetected: number;
+  currentUrl: string;
+  sitemapSummary: {
+    subSitemapsCount: number;
+    totalDiscovered: number;
+    pendingUpdateCount: number;
+    lastDiscoveredAt: string | null;
+  };
+  logs: string[];
+}
+
+export interface SingleMovieResult {
+  titre: string;
+  tmdbId: string | null;
+  urlSource: string;
+  lecteurs: Array<PlayerUpsertInput & { detail: string }>;
+  supabaseSynced: boolean;
+}
+
+function randomUserAgent(): string {
+  return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function detectChromiumExecutable(): string | undefined {
+  const fromEnv = (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '').trim();
+  if (fromEnv && fs.existsSync(fromEnv)) {
+    return fromEnv;
+  }
+
+  const msRoot = '/ms-playwright';
+  if (fs.existsSync(msRoot)) {
+    try {
+      const dirs = fs.readdirSync(msRoot);
+      for (const dir of dirs) {
+        if (dir.startsWith('chromium')) {
+          const candidates = [
+            path.join(msRoot, dir, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+            path.join(msRoot, dir, 'chrome-linux', 'chrome'),
+            path.join(msRoot, dir, 'chrome-linux64', 'chrome'),
+          ];
+          for (const candidate of candidates) {
+            if (fs.existsSync(candidate)) {
+              return candidate;
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore fs read errors
+    }
+  }
+
+  try {
+    const defaultPath = chromium.executablePath();
+    if (defaultPath && fs.existsSync(defaultPath)) {
+      return defaultPath;
+    }
+  } catch {
+    // Not installed in standard Playwright cache
+  }
+  return undefined;
+}
+
+export class RobotOrchestrator {
+  private db: MovieStorage;
+  private discoveredEntries: SitemapEntry[] = [];
+  private activeRobot: RobotStatusSnapshot['activeRobot'] = 'idle';
+  private status: RobotStatusSnapshot['status'] = 'idle';
+  private current = 0;
+  private total = 0;
+  private skipped = 0;
+  private errors = 0;
+  private playersSaved = 0;
+  private deadDetected = 0;
+  private currentUrl = '';
+  private subSitemapsCount = 0;
+  private lastDiscoveredAt: string | null = null;
+  private logs: string[] = [];
+  private pauseRequested = false;
+  private stopRequested = false;
+
+  constructor(db: MovieStorage) {
+    this.db = db;
+    this.addLog('Robots initialisés et prêts.');
+  }
+
+  private getSourceBaseUrl(): string | null {
+    const raw = (process.env.SOURCE_BASE_URL || '').trim();
+    if (!raw) return null;
+    try {
+      const normalized = normalizeBaseUrl(raw);
+      validatePublicHttpUrl(normalized);
+      return normalized;
+    } catch {
+      return null;
+    }
+  }
+
+  private getServerCookie(): string | null {
+    return sanitizeServerCookie(process.env.SOURCE_COOKIE);
+  }
+
+  getRuntimeConfig(): RobotRuntimeConfig {
+    const baseUrl = this.getSourceBaseUrl();
+    let sourceHost: string | null = null;
+    if (baseUrl) {
+      try {
+        sourceHost = new URL(baseUrl).host;
+      } catch {
+        sourceHost = null;
+      }
+    }
+
+    const cookieRaw = this.getServerCookie();
+    const parsedCookies = cookieRaw
+      ? parseCookiesForOrigin(cookieRaw, baseUrl || 'https://placeholder.example')
+      : [];
+
+    return {
+      sourceConfigured: Boolean(baseUrl),
+      sourceHost,
+      cookieConfigured: Boolean(cookieRaw),
+      cookieCount: parsedCookies.length,
+      supabaseConfigured: this.db.isSupabaseConfigured(),
+      chromiumAvailable: Boolean(detectChromiumExecutable()),
+    };
+  }
+
+  private addLog(message: string): void {
+    const timeLabel = new Date().toTimeString().slice(0, 8);
+    this.logs.push(`[${timeLabel}] ${message}`);
+    if (this.logs.length > 300) {
+      this.logs = this.logs.slice(-300);
+    }
+  }
+
+  getStatusSnapshot(): RobotStatusSnapshot {
+    const pendingUpdateCount = this.discoveredEntries.filter((entry) =>
+      this.db.needsUpdate(entry.url, entry.lastmod),
+    ).length;
+
+    return {
+      activeRobot: this.activeRobot,
+      status: this.status,
+      current: this.current,
+      total: this.total,
+      skipped: this.skipped,
+      errors: this.errors,
+      playersSaved: this.playersSaved,
+      deadDetected: this.deadDetected,
+      currentUrl: this.currentUrl,
+      sitemapSummary: {
+        subSitemapsCount: this.subSitemapsCount,
+        totalDiscovered: this.discoveredEntries.length,
+        pendingUpdateCount,
+        lastDiscoveredAt: this.lastDiscoveredAt,
+      },
+      logs: [...this.logs],
+    };
+  }
+
+  private buildHeaders(referer?: string): Record<string, string> {
+    const headers: Record<string, string> = {
+      'User-Agent': randomUserAgent(),
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7',
+      'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8',
+    };
+    if (referer) {
+      headers.Referer = referer;
+    }
+    const cookie = this.getServerCookie();
+    if (cookie) {
+      headers.Cookie = cookie;
+    }
+    return headers;
+  }
+
+  private async checkDeadLink(
+    iframeUrl: string,
+    referer: string,
+  ): Promise<{ statut: 'actif' | 'mort'; detail: string }> {
+    try {
+      const safeUrl = validatePublicHttpUrl(iframeUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      try {
+        const resp = await fetch(safeUrl, {
+          method: 'GET',
+          headers: {
+            'User-Agent': randomUserAgent(),
+            Referer: referer,
+            'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8',
+          },
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        const body = await resp.text();
+        return evaluateDeadLinkResponse(resp.status, body);
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      return {
+        statut: 'actif',
+        detail: `Vérif différée (${err instanceof Error ? err.name : 'Timeout'})`,
+      };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ROBOT 1 : DÉCOUVERTE SITEMAP XML
+  // -------------------------------------------------------------------------
+  async discoverSitemap(): Promise<RobotStatusSnapshot['sitemapSummary']> {
+    if (this.status === 'running' || this.status === 'paused') {
+      throw new Error('Un autre robot est déjà en cours d’exécution.');
+    }
+
+    const baseUrl = this.getSourceBaseUrl();
+    if (!baseUrl) {
+      throw new Error(
+        'Variable SOURCE_BASE_URL non configurée sur le serveur. Définissez-la dans vos variables d’environnement.',
+      );
+    }
+
+    this.activeRobot = 'sitemap';
+    this.status = 'running';
+    this.current = 0;
+    this.total = 0;
+    this.errors = 0;
+    this.currentUrl = `${baseUrl}/sitemap_index.xml`;
+    this.addLog(`Robot Sitemap démarré sur ${baseUrl}/sitemap_index.xml`);
+
+    try {
+      const indexUrl = validatePublicHttpUrl(`${baseUrl}/sitemap_index.xml`);
+      const indexResp = await fetch(indexUrl, {
+        headers: this.buildHeaders(baseUrl),
+      });
+      if (!indexResp.ok) {
+        throw new Error(`Échec lecture sitemap_index.xml (HTTP ${indexResp.status})`);
+      }
+
+      const indexXml = await indexResp.text();
+      const subSitemaps = parseSitemapIndex(indexXml);
+      this.subSitemapsCount = subSitemaps.length;
+      this.total = subSitemaps.length;
+      this.addLog(`Sous-sitemaps films détectés : ${subSitemaps.length}`);
+
+      const allEntries: SitemapEntry[] = [];
+      const seenUrls = new Set<string>();
+      const sourceHost = new URL(baseUrl).host;
+
+      for (let i = 0; i < subSitemaps.length; i += 1) {
+        const smUrl = validatePublicHttpUrl(subSitemaps[i], sourceHost);
+        this.current = i + 1;
+        this.currentUrl = smUrl;
+        try {
+          const smResp = await fetch(smUrl, { headers: this.buildHeaders(baseUrl) });
+          if (!smResp.ok) {
+            this.errors += 1;
+            this.addLog(`Erreur HTTP ${smResp.status} sur ${smUrl}`);
+            continue;
+          }
+          const smXml = await smResp.text();
+          const parsed = parseMovieSitemap(smXml);
+          let localCount = 0;
+          for (const entry of parsed) {
+            if (!seenUrls.has(entry.url)) {
+              seenUrls.add(entry.url);
+              allEntries.push(entry);
+              localCount += 1;
+            }
+          }
+          this.addLog(`  ↳ ${smUrl} : ${localCount} fiches trouvées`);
+        } catch (err) {
+          this.errors += 1;
+          this.addLog(`  ↳ Erreur ${smUrl} : ${err instanceof Error ? err.message : 'Inconnue'}`);
+        }
+      }
+
+      this.discoveredEntries = allEntries;
+      this.lastDiscoveredAt = new Date().toISOString();
+      this.status = 'completed';
+      this.activeRobot = 'idle';
+      this.currentUrl = '';
+      this.addLog(`Découverte terminée : ${allEntries.length} films recensés.`);
+      return this.getStatusSnapshot().sitemapSummary;
+    } catch (err) {
+      this.status = 'error';
+      this.activeRobot = 'idle';
+      this.addLog(`Erreur Robot Sitemap : ${err instanceof Error ? err.message : 'Échec inconnu'}`);
+      throw err;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ROBOT 2 : EXTRACTION MULTI-LECTEURS (PLAYWRIGHT HYBRIDE + FALLBACK HTTP)
+  // -------------------------------------------------------------------------
+  private async extractMovieViaHttp(
+    movieUrl: string,
+    verifyDeadLinks: boolean,
+  ): Promise<{
+    titre: string;
+    tmdbId: string | null;
+    lecteurs: Array<PlayerUpsertInput & { detail: string }>;
+  }> {
+    const resp = await fetch(movieUrl, { headers: this.buildHeaders(movieUrl) });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} lors du chargement de la fiche`);
+    }
+    const html = await resp.text();
+    const $ = cheerio.load(html);
+    const titre =
+      $('h1').first().text().trim() ||
+      $('meta[property="og:title"]').attr('content')?.trim() ||
+      $('title').first().text().trim() ||
+      'Film sans titre';
+
+    const tmdbMatch = html.match(/tmdb\s*[=:]\s*["']?(\d{2,10})/i);
+    const pidMatch = html.match(/(?:pid|post_id)\s*[=:]\s*["']?(\d{1,10})/i);
+    const tmdbId = tmdbMatch?.[1] || null;
+    const pid = pidMatch?.[1] || null;
+
+    const lecteursMap = new Map<string, PlayerUpsertInput & { detail: string }>();
+
+    // Iframes déjà présentes dans le DOM statique
+    $('iframe').each((_, el) => {
+      const rawSrc = ($(el).attr('src') || $(el).attr('data-src') || '').trim();
+      if (!rawSrc || rawSrc.startsWith('about:')) return;
+      const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
+      if (src.startsWith('http') && !lecteursMap.has(src)) {
+        lecteursMap.set(src, {
+          nom_serveur: 'Lecteur DOM',
+          langue: 'Inconnue',
+          url_iframe: src,
+          statut: 'actif',
+          detail: 'HTML initial',
+        });
+      }
+    });
+
+    // Tentative d'appel direct /wp-json/coflix/v1/resolve si TMDB/PID détectés
+    if (tmdbId) {
+      const origin = new URL(movieUrl).origin;
+      const resolveUrl = `${origin}/wp-json/coflix/v1/resolve?tmdb=${encodeURIComponent(tmdbId)}&type=movie${
+        pid ? `&pid=${encodeURIComponent(pid)}` : ''
+      }`;
+      try {
+        const resolveResp = await fetch(resolveUrl, { headers: this.buildHeaders(movieUrl) });
+        if (resolveResp.ok) {
+          const resolveJson = (await resolveResp.json()) as Record<string, unknown>;
+          const key = typeof resolveJson.k === 'string' ? resolveJson.k : null;
+          const items = Array.isArray(resolveJson.items)
+            ? resolveJson.items
+            : Array.isArray(resolveJson.players)
+              ? resolveJson.players
+              : [];
+
+          for (let idx = 0; idx < items.length; idx += 1) {
+            const item = items[idx] as Record<string, unknown>;
+            const directUrl = extractIframeFromPayload(item);
+            let finalUrl = directUrl;
+
+            if (!finalUrl && key) {
+              const playUrl = `${origin}/wp-json/coflix/v1/play?k=${encodeURIComponent(key)}&i=${idx}`;
+              const playResp = await fetch(playUrl, { headers: this.buildHeaders(movieUrl) });
+              if (playResp.ok) {
+                const playData = await playResp.json();
+                finalUrl = extractIframeFromPayload(playData);
+              }
+            }
+
+            if (finalUrl && !lecteursMap.has(finalUrl)) {
+              const label = String(item.label || item.name || item.server || `Serveur ${idx + 1}`);
+              lecteursMap.set(finalUrl, {
+                nom_serveur: label,
+                langue: detectLanguage(`${label} ${String(item.lang || '')}`),
+                url_iframe: finalUrl,
+                statut: 'actif',
+                detail: 'API resolve/play',
+              });
+            }
+          }
+        }
+      } catch {
+        // Fallback silencieux si resolve non exposé en GET direct
+      }
+    }
+
+    const lecteurs = Array.from(lecteursMap.values());
+    if (verifyDeadLinks) {
+      for (const l of lecteurs) {
+        const res = await this.checkDeadLink(l.url_iframe, movieUrl);
+        l.statut = res.statut;
+        l.detail = res.detail;
+      }
+    }
+
+    return { titre, tmdbId, lecteurs };
+  }
+
+  private async extractMovieWithPlaywrightContext(
+    context: BrowserContext,
+    movieUrl: string,
+    verifyDeadLinks: boolean,
+  ): Promise<{
+    titre: string;
+    tmdbId: string | null;
+    lecteurs: Array<PlayerUpsertInput & { detail: string }>;
+  }> {
+    const page = await context.newPage();
+
+    const closePopup = (newPage: Page): void => {
+      if (newPage !== page) {
+        void newPage.close().catch(() => undefined);
+      }
+    };
+    context.on('page', closePopup);
+
+    let tmdbId: string | null = null;
+    let resolvePayload: unknown = null;
+    const latestPlayUrls: string[] = [];
+    const networkDeadUrls = new Set<string>();
+
+    const pageOrigin = new URL(movieUrl).origin;
+    const onResponse = async (resp: Response): Promise<void> => {
+      const respUrl = resp.url();
+      try {
+        if (respUrl.includes('/wp-json/coflix/v1/resolve')) {
+          const parsedTmdb = extractTmdbIdFromUrl(respUrl);
+          if (parsedTmdb) tmdbId = parsedTmdb;
+          if (resp.status() === 200) {
+            resolvePayload = await resp.json().catch(() => null);
+          }
+        } else if (respUrl.includes('/wp-json/coflix/v1/play')) {
+          if (resp.status() === 200) {
+            const rawText = await resp.text().catch(() => '');
+            let parsedData: unknown = rawText;
+            try {
+              parsedData = JSON.parse(rawText);
+            } catch {
+              // Keep raw string
+            }
+            const embedUrl = extractIframeFromPayload(parsedData);
+            if (embedUrl) {
+              latestPlayUrls.push(embedUrl);
+            }
+          }
+        } else if (resp.request().resourceType() === 'sub_frame') {
+          if (resp.status() === 404 || resp.status() === 410) {
+            networkDeadUrls.add(respUrl);
+          }
+          if (
+            !isIgnoredIframeUrl(respUrl) &&
+            !isContainerIframeUrl(respUrl) &&
+            !respUrl.startsWith(pageOrigin)
+          ) {
+            latestPlayUrls.push(respUrl);
+          }
+        } else if (
+          (resp.status() === 404 || resp.status() === 410) &&
+          resp.request().resourceType() === 'document'
+        ) {
+          networkDeadUrls.add(respUrl);
+        }
+      } catch {
+        // Ignore response parsing errors
+      }
+    };
+
+    page.on('response', onResponse);
+
+    try {
+      await page.goto(movieUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page
+        .waitForResponse((r) => r.url().includes('/wp-json/coflix/v1/resolve'), { timeout: 9000 })
+        .catch(() => undefined);
+      await page.waitForTimeout(1500);
+
+      const titre = await page
+        .evaluate(() => {
+          const h1 = document.querySelector('h1')?.textContent?.trim();
+          const og = document
+            .querySelector('meta[property="og:title"]')
+            ?.getAttribute('content')
+            ?.trim();
+          return h1 || og || document.title.trim() || 'Film sans titre';
+        })
+        .catch(() => 'Film sans titre');
+
+      const readAllFrameIframes = async (): Promise<string[]> => {
+        const collected: string[] = [];
+        const seen = new Set<string>();
+        const pageOrigin = new URL(movieUrl).origin;
+
+        for (const frame of page.frames()) {
+          const frameUrl = frame.url();
+          if (
+            frame !== page.mainFrame() &&
+            !isIgnoredIframeUrl(frameUrl) &&
+            !frameUrl.startsWith(pageOrigin)
+          ) {
+            if (!seen.has(frameUrl)) {
+              seen.add(frameUrl);
+              collected.push(frameUrl);
+            }
+          }
+
+          try {
+            const innerUrls = await frame.evaluate(() => {
+              const urls: string[] = [];
+              document.querySelectorAll('iframe').forEach((el) => {
+                const raw = (el.getAttribute('src') || el.getAttribute('data-src') || '').trim();
+                if (!raw || raw.startsWith('about:')) return;
+                urls.push(raw.startsWith('//') ? `https:${raw}` : raw);
+              });
+              return urls;
+            });
+            for (const candidate of innerUrls) {
+              if (!isIgnoredIframeUrl(candidate) && !seen.has(candidate)) {
+                seen.add(candidate);
+                collected.push(candidate);
+              }
+            }
+          } catch {
+            // Cross-origin or detached frame: URL already captured via frame.url()
+          }
+        }
+        return collected;
+      };
+
+      const lecteursMap = new Map<string, PlayerUpsertInput & { detail: string }>();
+      const menuButtons = page.locator('button.cfp-menu-btn');
+      const menuCount = await menuButtons.count();
+
+      const registerCapturedUrl = async (
+        capturedUrl: string | null,
+        serverName: string,
+        langue: string,
+      ): Promise<void> => {
+        if (!capturedUrl || isIgnoredIframeUrl(capturedUrl) || lecteursMap.has(capturedUrl)) return;
+        let statut: 'actif' | 'mort' = networkDeadUrls.has(capturedUrl) ? 'mort' : 'actif';
+        let detail = statut === 'mort' ? 'HTTP 404/410 réseau' : 'OK';
+        if (statut === 'actif' && verifyDeadLinks) {
+          const res = await this.checkDeadLink(capturedUrl, movieUrl);
+          statut = res.statut;
+          detail = res.detail;
+        }
+        lecteursMap.set(capturedUrl, {
+          nom_serveur: serverName,
+          langue,
+          url_iframe: capturedUrl,
+          statut,
+          detail,
+        });
+      };
+
+      const resolveBestIframeAfterClick = async (
+        prevPlayCount: number,
+        prevFrames: Set<string>,
+      ): Promise<string[]> => {
+        await page.waitForTimeout(2800);
+        const nowFrames = await readAllFrameIframes();
+        const freshFrames = nowFrames.filter((u) => !prevFrames.has(u));
+        const candidates: string[] = [];
+
+        // Priorité aux nouvelles iframes finales (non-conteneurs) apparues dans le DOM / frames imbriquées
+        const nonContainers = freshFrames.filter((u) => !isContainerIframeUrl(u));
+        if (nonContainers.length > 0) {
+          candidates.push(...nonContainers);
+        }
+
+        if (latestPlayUrls.length > prevPlayCount) {
+          const playUrl = latestPlayUrls[latestPlayUrls.length - 1];
+          if (!isContainerIframeUrl(playUrl) || candidates.length === 0) {
+            candidates.push(playUrl);
+          }
+        }
+
+        if (candidates.length === 0 && freshFrames.length > 0) {
+          candidates.push(...freshFrames);
+        }
+        if (candidates.length === 0 && nowFrames.length > 0) {
+          const fallbackNonContainer = nowFrames.filter((u) => !isContainerIframeUrl(u));
+          candidates.push(
+            fallbackNonContainer.length > 0
+              ? fallbackNonContainer[fallbackNonContainer.length - 1]
+              : nowFrames[nowFrames.length - 1],
+          );
+        }
+        return Array.from(new Set(candidates));
+      };
+
+      if (menuCount > 0) {
+        for (let m = 0; m < menuCount; m += 1) {
+          const menuBtn = menuButtons.nth(m);
+          const serverLabel = ((await menuBtn.innerText().catch(() => '')) || `Serveur ${m + 1}`)
+            .replace(/\s+/g, ' ')
+            .trim();
+
+          try {
+            await menuBtn.click({ timeout: 5000 });
+            await page.waitForTimeout(450);
+          } catch {
+            continue;
+          }
+
+          let activeItems = page.locator('div.cfp-menu.has-active button.cfp-item');
+          if ((await activeItems.count()) === 0) {
+            activeItems = page.locator('button.cfp-item:visible');
+          }
+
+          const itemsCount = await activeItems.count();
+          for (let i = 0; i < itemsCount; i += 1) {
+            const itemBtn = activeItems.nth(i);
+            try {
+              if (!(await itemBtn.isVisible())) {
+                await menuBtn.click({ timeout: 3000 });
+                await page.waitForTimeout(300);
+              }
+
+              const itemText = ((await itemBtn.innerText().catch(() => '')) || `Lecteur ${i + 1}`)
+                .replace(/\s+/g, ' ')
+                .trim();
+              const langue = detectLanguage(`${serverLabel} ${itemText}`);
+              const fullName = `${serverLabel} - ${itemText}`;
+
+              const prevPlayCount = latestPlayUrls.length;
+              const prevDomIframes = new Set(await readAllFrameIframes());
+
+              await itemBtn.click({ timeout: 5000 });
+              const resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
+
+              for (const capturedUrl of resolvedUrls) {
+                await registerCapturedUrl(capturedUrl, fullName, langue);
+              }
+            } catch {
+              continue;
+            }
+          }
+        }
+      } else {
+        const directItems = page.locator('button.cfp-item');
+        const directCount = await directItems.count();
+        for (let i = 0; i < directCount; i += 1) {
+          const itemBtn = directItems.nth(i);
+          try {
+            const itemText = ((await itemBtn.innerText().catch(() => '')) || `Lecteur ${i + 1}`)
+              .replace(/\s+/g, ' ')
+              .trim();
+            const prevPlayCount = latestPlayUrls.length;
+            const prevDomIframes = new Set(await readAllFrameIframes());
+            await itemBtn.click({ timeout: 5000 });
+            const resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
+            for (const capturedUrl of resolvedUrls) {
+              await registerCapturedUrl(capturedUrl, itemText, detectLanguage(itemText));
+            }
+          } catch {
+            continue;
+          }
+        }
+      }
+
+      // Capturer aussi toute iframe vidéo déjà présente ou résolue dans les frames après chargement
+      for (const frameSrc of await readAllFrameIframes()) {
+        if (!isContainerIframeUrl(frameSrc)) {
+          await registerCapturedUrl(frameSrc, 'Lecteur Iframe', 'Inconnue');
+        }
+      }
+
+      const resolveExtra = extractIframeFromPayload(resolvePayload);
+      if (resolveExtra) {
+        await registerCapturedUrl(resolveExtra, 'API Resolve', 'Inconnue');
+      }
+
+      return {
+        titre,
+        tmdbId,
+        lecteurs: Array.from(lecteursMap.values()),
+      };
+    } finally {
+      context.off('page', closePopup);
+      page.off('response', onResponse);
+      await page.close().catch(() => undefined);
+    }
+  }
+
+  private async launchPlaywrightBrowser(
+    targetOrigin?: string,
+  ): Promise<{ browser: Browser; context: BrowserContext }> {
+    const executablePath = detectChromiumExecutable();
+    if (!executablePath) {
+      throw new Error('Binaire Chromium introuvable.');
+    }
+
+    const browser = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: [
+        '--disable-blink-features=AutomationControlled',
+        '--no-sandbox',
+        '--disable-dev-shm-usage',
+      ],
+    });
+
+    const context = await browser.newContext({
+      userAgent: randomUserAgent(),
+      viewport: { width: 1366, height: 900 },
+      locale: 'fr-FR',
+      timezoneId: 'Europe/Paris',
+    });
+
+    await context.addInitScript(
+      "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });",
+    );
+
+    const cookie = this.getServerCookie();
+    const effectiveOrigin = targetOrigin || this.getSourceBaseUrl();
+    if (cookie && effectiveOrigin) {
+      const browserCookies = parseCookiesForOrigin(cookie, effectiveOrigin);
+      if (browserCookies.length > 0) {
+        await context.addCookies(browserCookies);
+      }
+    }
+
+    return { browser, context };
+  }
+
+  async testSingleMovie(
+    rawMovieUrl: string,
+    options: { engineMode?: 'playwright' | 'http'; verifyDeadLinks?: boolean } = {},
+  ): Promise<SingleMovieResult> {
+    const baseUrl = this.getSourceBaseUrl();
+    const allowedHost = baseUrl ? new URL(baseUrl).host : null;
+    const safeUrl = validatePublicHttpUrl(rawMovieUrl, allowedHost);
+    const verifyDeadLinks = options.verifyDeadLinks ?? true;
+    const preferPlaywright = (options.engineMode || 'playwright') === 'playwright';
+    const hasChromium = Boolean(detectChromiumExecutable());
+
+    this.addLog(`Test unitaire lancé sur ${safeUrl}`);
+
+    let extracted: {
+      titre: string;
+      tmdbId: string | null;
+      lecteurs: Array<PlayerUpsertInput & { detail: string }>;
+    };
+
+    if (preferPlaywright && hasChromium) {
+      const { browser, context } = await this.launchPlaywrightBrowser(new URL(safeUrl).origin);
+      try {
+        extracted = await this.extractMovieWithPlaywrightContext(context, safeUrl, verifyDeadLinks);
+      } finally {
+        await context.close().catch(() => undefined);
+        await browser.close().catch(() => undefined);
+      }
+    } else {
+      extracted = await this.extractMovieViaHttp(safeUrl, verifyDeadLinks);
+    }
+
+    const filmId = this.db.upsertFilm(extracted.titre, extracted.tmdbId, safeUrl, null);
+    this.db.saveLecteurs(filmId, extracted.lecteurs);
+    const syncRes = await this.db.syncFilmToSupabase(
+      extracted.titre,
+      extracted.tmdbId,
+      safeUrl,
+      null,
+      extracted.lecteurs,
+    );
+
+    if (this.db.isSupabaseConfigured()) {
+      if (syncRes.synced) {
+        this.addLog(`  ↳ Supabase synchronisé (${syncRes.savedLecteurs} lecteur(s)).`);
+      } else if (syncRes.error) {
+        this.addLog(`  ⚠ Échec synchro Supabase : ${syncRes.error}`);
+      }
+    }
+
+    this.addLog(
+      `Test terminé : "${extracted.titre}" (TMDB: ${extracted.tmdbId || 'N/A'}) — ${extracted.lecteurs.length} lecteur(s)`,
+    );
+
+    return {
+      titre: extracted.titre,
+      tmdbId: extracted.tmdbId,
+      urlSource: safeUrl,
+      lecteurs: extracted.lecteurs,
+      supabaseSynced: syncRes.synced,
+    };
+  }
+
+  startBatchScrape(options: BatchScrapeOptions): void {
+    if (this.status === 'running' || this.status === 'paused') {
+      throw new Error('Un robot est déjà actif.');
+    }
+    if (this.discoveredEntries.length === 0) {
+      throw new Error('Aucun film découvert. Lancez d’abord le Robot Sitemap XML.');
+    }
+
+    this.activeRobot = 'extractor';
+    this.status = 'running';
+    this.pauseRequested = false;
+    this.stopRequested = false;
+    this.current = 0;
+    this.total = this.discoveredEntries.length;
+    this.skipped = 0;
+    this.errors = 0;
+    this.playersSaved = 0;
+    this.deadDetected = 0;
+    this.currentUrl = '';
+
+    void this.runBatchLoop(options);
+  }
+
+  private async runBatchLoop(options: BatchScrapeOptions): Promise<void> {
+    const entries = [...this.discoveredEntries];
+    const usePlaywright =
+      options.engineMode === 'playwright' && Boolean(detectChromiumExecutable());
+    this.addLog(
+      `Robot Extracteur démarré (${usePlaywright ? 'Playwright Hybride' : 'HTTP/API Rapide'}) sur ${entries.length} fiches.`,
+    );
+
+    let browser: Browser | null = null;
+    let context: BrowserContext | null = null;
+
+    try {
+      if (usePlaywright) {
+        const launched = await this.launchPlaywrightBrowser();
+        browser = launched.browser;
+        context = launched.context;
+      }
+
+      for (let i = 0; i < entries.length; i += 1) {
+        if (this.stopRequested) {
+          this.status = 'stopped';
+          this.addLog('Arrêt du Robot Extracteur confirmé.');
+          break;
+        }
+
+        while (this.pauseRequested && !this.stopRequested) {
+          this.status = 'paused';
+          await sleep(400);
+        }
+
+        if (this.stopRequested) {
+          this.status = 'stopped';
+          break;
+        }
+
+        this.status = 'running';
+        const entry = entries[i];
+        this.current = i + 1;
+        this.currentUrl = entry.url;
+
+        if (!options.forceRescan && !this.db.needsUpdate(entry.url, entry.lastmod)) {
+          this.skipped += 1;
+          continue;
+        }
+
+        try {
+          const extracted =
+            usePlaywright && context
+              ? await this.extractMovieWithPlaywrightContext(
+                  context,
+                  entry.url,
+                  options.verifyDeadLinks,
+                )
+              : await this.extractMovieViaHttp(entry.url, options.verifyDeadLinks);
+
+          const filmId = this.db.upsertFilm(
+            extracted.titre,
+            extracted.tmdbId,
+            entry.url,
+            entry.lastmod,
+          );
+          const savedCount = this.db.saveLecteurs(filmId, extracted.lecteurs);
+          this.playersSaved += savedCount;
+          this.deadDetected += extracted.lecteurs.filter((l) => l.statut === 'mort').length;
+
+          const syncRes = await this.db.syncFilmToSupabase(
+            extracted.titre,
+            extracted.tmdbId,
+            entry.url,
+            entry.lastmod,
+            extracted.lecteurs,
+          );
+
+          const syncSuffix = this.db.isSupabaseConfigured()
+            ? syncRes.synced
+              ? ' · Supabase OK'
+              : ` · Supabase erreur (${syncRes.error || 'inconnue'})`
+            : '';
+
+          this.addLog(
+            `[${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`,
+          );
+        } catch (err) {
+          this.errors += 1;
+          this.addLog(
+            `Erreur [${this.current}/${this.total}] ${entry.url} : ${
+              err instanceof Error ? err.message : 'Échec'
+            }`,
+          );
+        }
+
+        if (i < entries.length - 1 && !this.stopRequested) {
+          const minMs = Math.max(0.5, options.delayMinSec) * 1000;
+          const maxMs = Math.max(minMs, options.delayMaxSec * 1000);
+          const delayMs = minMs + Math.random() * (maxMs - minMs);
+          await sleep(delayMs);
+        }
+      }
+
+      if (!this.stopRequested) {
+        this.status = 'completed';
+        this.addLog(
+          `Extraction terminée : ${this.playersSaved} lecteur(s) sauvé(s), ${this.skipped} ignoré(s), ${this.errors} erreur(s).`,
+        );
+      }
+    } catch (err) {
+      this.status = 'error';
+      this.addLog(
+        `Erreur critique Robot Extracteur : ${err instanceof Error ? err.message : 'Échec'}`,
+      );
+    } finally {
+      this.activeRobot = 'idle';
+      this.currentUrl = '';
+      if (context) await context.close().catch(() => undefined);
+      if (browser) await browser.close().catch(() => undefined);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ROBOT 3 : VÉRIFICATEUR DE LIENS MORTS
+  // -------------------------------------------------------------------------
+  startHealthCheck(onlyActive = false): void {
+    if (this.status === 'running' || this.status === 'paused') {
+      throw new Error('Un robot est déjà actif.');
+    }
+
+    const allLecteurs = this.db.getAllLecteurs();
+    const targets = onlyActive
+      ? allLecteurs.filter((l) => l.statut === 'actif')
+      : allLecteurs;
+
+    if (targets.length === 0) {
+      throw new Error('Aucun lecteur enregistré à vérifier.');
+    }
+
+    this.activeRobot = 'health_check';
+    this.status = 'running';
+    this.pauseRequested = false;
+    this.stopRequested = false;
+    this.current = 0;
+    this.total = targets.length;
+    this.skipped = 0;
+    this.errors = 0;
+    this.playersSaved = 0;
+    this.deadDetected = 0;
+    this.currentUrl = '';
+
+    void this.runHealthCheckLoop(targets);
+  }
+
+  private async runHealthCheckLoop(
+    targets: Array<{ id: number; url_iframe: string; url_source: string; nom_serveur: string }>,
+  ): Promise<void> {
+    this.addLog(`Robot Vérificateur démarré sur ${targets.length} lecteur(s).`);
+
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        if (this.stopRequested) {
+          this.status = 'stopped';
+          this.addLog('Arrêt du Robot Vérificateur.');
+          break;
+        }
+
+        const target = targets[i];
+        this.current = i + 1;
+        this.currentUrl = target.url_iframe;
+
+        // Ne pas faire d'appels réseau sur les domaines fictifs de démonstration
+        if (target.url_iframe.includes('.example.test')) {
+          this.playersSaved += 1;
+          this.addLog(`[${this.current}/${this.total}] Démo conservée : ${target.nom_serveur}`);
+          await sleep(180);
+          continue;
+        }
+
+        const result = await this.checkDeadLink(target.url_iframe, target.url_source);
+        this.db.updateLecteurStatus(target.id, result.statut);
+        await this.db.syncLecteurStatusToSupabase(
+          target.url_source,
+          target.url_iframe,
+          result.statut,
+        );
+        this.playersSaved += 1;
+        if (result.statut === 'mort') {
+          this.deadDetected += 1;
+          this.addLog(
+            `[MORT] ${target.nom_serveur} (${result.detail}) -> ${target.url_iframe}`,
+          );
+        } else {
+          this.addLog(`[ACTIF] ${target.nom_serveur} (${result.detail})`);
+        }
+        await sleep(250);
+      }
+
+      if (!this.stopRequested) {
+        this.status = 'completed';
+        this.addLog(
+          `Vérification terminée : ${this.playersSaved} contrôlé(s), ${this.deadDetected} lien(s) mort(s).`,
+        );
+      }
+    } catch (err) {
+      this.status = 'error';
+      this.addLog(
+        `Erreur Robot Vérificateur : ${err instanceof Error ? err.message : 'Inconnue'}`,
+      );
+    } finally {
+      this.activeRobot = 'idle';
+      this.currentUrl = '';
+    }
+  }
+
+  pause(): void {
+    if (this.status === 'running') {
+      this.pauseRequested = true;
+      this.status = 'paused';
+      this.addLog('Mise en pause demandée.');
+    }
+  }
+
+  resume(): void {
+    if (this.status === 'paused') {
+      this.pauseRequested = false;
+      this.status = 'running';
+      this.addLog('Reprise demandée.');
+    }
+  }
+
+  stop(): void {
+    if (this.status === 'running' || this.status === 'paused') {
+      this.stopRequested = true;
+      this.pauseRequested = false;
+      this.addLog('Arrêt immédiat demandé.');
+    }
+  }
+}

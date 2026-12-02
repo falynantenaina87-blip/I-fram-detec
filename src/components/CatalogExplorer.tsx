@@ -1,0 +1,468 @@
+import { useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Database,
+  Download,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import type { FilmWithLecteurs } from '../types';
+
+interface CatalogExplorerProps {
+  films: FilmWithLecteurs[];
+  languages: string[];
+  loading: boolean;
+  search: string;
+  langue: string;
+  statut: string;
+  onSearchChange: (val: string) => void;
+  onLangueChange: (val: string) => void;
+  onStatutChange: (val: string) => void;
+  onSeedDemo: () => Promise<void>;
+  onClearAll: () => Promise<void>;
+}
+
+export function CatalogExplorer({
+  films,
+  languages,
+  loading,
+  search,
+  langue,
+  statut,
+  onSearchChange,
+  onLangueChange,
+  onStatutChange,
+  onSeedDemo,
+  onClearAll,
+}: CatalogExplorerProps) {
+  const [viewMode, setViewMode] = useState<'films' | 'links'>('films');
+  const [expandedFilmIds, setExpandedFilmIds] = useState<Record<number, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const toggleExpand = (id: number) => {
+    setExpandedFilmIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const copyLink = async (id: string, url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const exportUrl = (format: 'csv' | 'json') => {
+    const params = new URLSearchParams({ format, search, langue, statut });
+    return `/api/catalog/export?${params.toString()}`;
+  };
+
+  const allFlatLinks = films.flatMap((film) =>
+    film.lecteurs.map((lecteur) => ({
+      filmTitle: film.titre,
+      tmdbId: film.tmdb_id,
+      lecteur,
+    })),
+  );
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 border-b border-slate-200 pb-6 md:flex-row md:items-end md:justify-between">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+            Catalogue &amp; Lecteurs Extraits
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Consultez les films indexés, parcourez tous les liens iframes détectés et exportez vos données.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('films')}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'films'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Par film ({films.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('links')}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'links'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Tous les liens ({allFlatLinks.length})
+            </button>
+          </div>
+
+          <a
+            href={exportUrl('csv')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Export CSV</span>
+          </a>
+          <a
+            href={exportUrl('json')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Export JSON</span>
+          </a>
+          <button
+            type="button"
+            onClick={onSeedDemo}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <Database className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Charger démo</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClearAll}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 whitespace-nowrap shrink-0"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Vider</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Barre de filtrage */}
+      <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-5 md:grid-cols-4">
+        <div className="md:col-span-2">
+          <label htmlFor="catalog-search" className="block text-xs font-medium text-slate-600">
+            Rechercher (titre, TMDB ID, serveur)
+          </label>
+          <div className="relative mt-1.5">
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+              aria-hidden="true"
+            />
+            <input
+              id="catalog-search"
+              type="search"
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder="Ex : Horizons, 845210, Vidzy..."
+              className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label htmlFor="catalog-lang" className="block text-xs font-medium text-slate-600">
+            Langue
+          </label>
+          <select
+            id="catalog-lang"
+            value={langue}
+            onChange={(e) => onLangueChange(e.target.value)}
+            className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+          >
+            <option value="Toutes">Toutes</option>
+            {languages.map((lang) => (
+              <option key={lang} value={lang}>
+                {lang}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div>
+          <label htmlFor="catalog-status" className="block text-xs font-medium text-slate-600">
+            Statut des lecteurs
+          </label>
+          <select
+            id="catalog-status"
+            value={statut}
+            onChange={(e) => onStatutChange(e.target.value)}
+            className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+          >
+            <option value="Tous">Tous</option>
+            <option value="actif">Actif uniquement</option>
+            <option value="mort">Mort uniquement</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Tableau principal */}
+      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+        {loading ? (
+          <div className="space-y-3 p-6">
+            <div className="h-10 w-full rounded bg-slate-100" />
+            <div className="h-10 w-full rounded bg-slate-100" />
+            <div className="h-10 w-full rounded bg-slate-100" />
+          </div>
+        ) : films.length === 0 ? (
+          <div className="p-10 text-center">
+            <p className="font-display text-base font-semibold text-slate-900">
+              Aucun film ne correspond à vos critères
+            </p>
+            <p className="mt-1 text-sm text-slate-500">
+              Lancez un robot d’extraction, modifiez les filtres ou chargez le jeu de démonstration.
+            </p>
+            <button
+              type="button"
+              onClick={onSeedDemo}
+              className="mt-4 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"
+            >
+              Charger des fiches d’exemple
+            </button>
+          </div>
+        ) : viewMode === 'links' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 font-medium text-slate-500">
+                  <th className="py-3 pl-5 pr-3">Film</th>
+                  <th className="py-3 px-3">Serveur</th>
+                  <th className="py-3 px-3">Langue</th>
+                  <th className="py-3 px-3">Lien Iframe</th>
+                  <th className="py-3 px-3">Statut</th>
+                  <th className="py-3 pl-3 pr-5 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {allFlatLinks.map(({ filmTitle, tmdbId, lecteur }) => {
+                  const key = `flat-${lecteur.id}`;
+                  const isCopied = copiedId === key;
+                  return (
+                    <tr key={lecteur.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 pl-5 pr-3">
+                        <div className="font-medium text-slate-900">{filmTitle}</div>
+                        <div className="font-mono text-[11px] text-slate-500">
+                          TMDB: {tmdbId || '—'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 font-medium text-slate-800">
+                        {lecteur.nom_serveur}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-slate-700">{lecteur.langue}</td>
+                      <td className="max-w-md truncate py-3 px-3 font-mono text-slate-600">
+                        <a
+                          href={lecteur.url_iframe}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="hover:text-blue-600 hover:underline"
+                        >
+                          {lecteur.url_iframe}
+                        </a>
+                      </td>
+                      <td className="py-3 px-3 font-medium">
+                        <span
+                          className={
+                            lecteur.statut === 'actif' ? 'text-emerald-700' : 'text-red-700'
+                          }
+                        >
+                          {lecteur.statut === 'actif' ? 'Actif' : 'Mort'}
+                        </span>
+                      </td>
+                      <td className="py-3 pl-3 pr-5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => void copyLink(key, lecteur.url_iframe)}
+                          aria-label={`Copier le lien ${lecteur.nom_serveur}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                              <span>Copié</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Copier</span>
+                            </>
+                          )}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
+                  <th className="py-3 pl-5 pr-3">Film</th>
+                  <th className="py-3 px-3">TMDB ID</th>
+                  <th className="py-3 px-3">Lecteurs</th>
+                  <th className="py-3 px-3">Dernière maj</th>
+                  <th className="py-3 pl-3 pr-5 text-right">Détails</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {films.map((film) => {
+                  const isExpanded = Boolean(expandedFilmIds[film.id]);
+                  const activeCount = film.lecteurs.filter((l) => l.statut === 'actif').length;
+                  const deadCount = film.lecteurs.filter((l) => l.statut === 'mort').length;
+
+                  return (
+                    <FragmentRow
+                      key={film.id}
+                      film={film}
+                      isExpanded={isExpanded}
+                      activeCount={activeCount}
+                      deadCount={deadCount}
+                      copiedId={copiedId}
+                      onCopyLink={copyLink}
+                      onToggle={() => toggleExpand(film.id)}
+                    />
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function FragmentRow({
+  film,
+  isExpanded,
+  activeCount,
+  deadCount,
+  copiedId,
+  onCopyLink,
+  onToggle,
+}: {
+  film: FilmWithLecteurs;
+  isExpanded: boolean;
+  activeCount: number;
+  deadCount: number;
+  copiedId: string | null;
+  onCopyLink: (id: string, url: string) => Promise<void>;
+  onToggle: () => void;
+}) {
+  return (
+    <>
+      <tr className="hover:bg-slate-50/70">
+        <td className="py-3.5 pl-5 pr-3">
+          <div className="font-medium text-slate-900">{film.titre}</div>
+          <div className="mt-0.5 max-w-md truncate font-mono text-xs text-slate-500">
+            {film.url_source}
+          </div>
+        </td>
+        <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700">
+          {film.tmdb_id || '—'}
+        </td>
+        <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-700">
+          <span>{film.lecteurs.length} total</span>
+          <span className="mx-1.5 text-slate-300">/</span>
+          <span className="text-emerald-700">{activeCount} actif(s)</span>
+          {deadCount > 0 && (
+            <>
+              <span className="mx-1.5 text-slate-300">/</span>
+              <span className="text-red-700">{deadCount} mort(s)</span>
+            </>
+          )}
+        </td>
+        <td className="py-3.5 px-3 font-mono text-xs tabular-nums text-slate-500">
+          {(film.lastmod || film.date_ajout).slice(0, 10)}
+        </td>
+        <td className="py-3.5 pl-3 pr-5 text-right">
+          <button
+            type="button"
+            onClick={onToggle}
+            aria-expanded={isExpanded}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          >
+            {isExpanded ? (
+              <>
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Masquer</span>
+              </>
+            ) : (
+              <>
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Lecteurs</span>
+              </>
+            )}
+          </button>
+        </td>
+      </tr>
+
+      {isExpanded && (
+        <tr className="bg-slate-50/80">
+          <td colSpan={5} className="px-6 py-4">
+            {film.lecteurs.length === 0 ? (
+              <p className="text-xs text-slate-500">Aucun lecteur enregistré pour ce film.</p>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-4 font-medium">Serveur</th>
+                    <th className="py-2 pr-4 font-medium">Langue</th>
+                    <th className="py-2 pr-4 font-medium">URL Iframe</th>
+                    <th className="py-2 pr-4 font-medium">Statut</th>
+                    <th className="py-2 pr-4 font-medium">Vérification</th>
+                    <th className="py-2 font-medium text-right">Copier</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/70">
+                  {film.lecteurs.map((l) => {
+                    const key = `row-${l.id}`;
+                    const isCopied = copiedId === key;
+                    return (
+                      <tr key={l.id}>
+                        <td className="py-2 pr-4 font-medium text-slate-800">{l.nom_serveur}</td>
+                        <td className="py-2 pr-4 font-mono text-slate-700">{l.langue}</td>
+                        <td className="max-w-sm truncate py-2 pr-4 font-mono text-slate-600">
+                          <a
+                            href={l.url_iframe}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="hover:text-blue-600 hover:underline"
+                          >
+                            {l.url_iframe}
+                          </a>
+                        </td>
+                        <td className="py-2 pr-4 font-medium">
+                          <span className={l.statut === 'actif' ? 'text-emerald-700' : 'text-red-700'}>
+                            {l.statut === 'actif' ? 'Actif' : 'Mort'}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-4 font-mono tabular-nums text-slate-500">
+                          {l.date_verification}
+                        </td>
+                        <td className="py-2 text-right">
+                          <button
+                            type="button"
+                            onClick={() => void onCopyLink(key, l.url_iframe)}
+                            aria-label={`Copier l'iframe ${l.nom_serveur}`}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                          >
+                            {isCopied ? 'Copié' : 'Copier'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}

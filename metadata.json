@@ -1,0 +1,6 @@
+{
+  "name": "MediaIndex — Extracteur & Moniteur Vidéo",
+  "description": "Suite d'automatisation avec robots Playwright, découverte Sitemap XML, base SQLite/Supabase et contrôle de disponibilité des lecteurs vidéo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
