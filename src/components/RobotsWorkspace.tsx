@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  Bell,
+  Bot,
+  CheckCircle2,
   FileSearch,
   Pause,
   Play,
@@ -8,17 +12,25 @@ import {
   Square,
   Terminal,
 } from 'lucide-react';
+import { SupabaseStatusBar } from './SupabaseStatusWindow';
 import type {
   CatalogStats,
+  RobotNotificationItem,
   RobotStatusSnapshot,
   RuntimeConfigStatus,
   SingleMovieTestResult,
+  SupabaseStatusSnapshot,
 } from '../types';
 
 interface RobotsWorkspaceProps {
   stats: CatalogStats;
   config: RuntimeConfigStatus;
   robotStatus: RobotStatusSnapshot;
+  notifications: RobotNotificationItem[];
+  supabaseStatus: SupabaseStatusSnapshot | null;
+  supabaseChecking: boolean;
+  onRefreshSupabase: () => Promise<void>;
+  onOpenSupabaseWindow: () => void;
   engineMode: 'playwright' | 'http';
   onEngineModeChange: (mode: 'playwright' | 'http') => void;
   verifyDeadLinks: boolean;
@@ -35,6 +47,17 @@ interface RobotsWorkspaceProps {
   onStopBatch: () => Promise<void>;
   onStartHealthCheck: (onlyActive: boolean) => Promise<void>;
   onTestSingleMovie: (url: string) => Promise<SingleMovieTestResult | null>;
+  onUpdateAutopilot: (partial: {
+    enabled?: boolean;
+    interval_minutes?: number;
+    run_health_check?: boolean;
+    engine_mode?: 'playwright' | 'http';
+    delay_min_sec?: number;
+    delay_max_sec?: number;
+  }) => Promise<void>;
+  onRunAutopilotNow: () => Promise<void>;
+  onMarkNotificationsRead: () => Promise<void>;
+  onClearNotifications: () => Promise<void>;
 }
 
 const STATUS_LABELS: Record<RobotStatusSnapshot['status'], string> = {
@@ -46,10 +69,36 @@ const STATUS_LABELS: Record<RobotStatusSnapshot['status'], string> = {
   error: 'Erreur',
 };
 
+const INTERVAL_OPTIONS = [
+  { value: 30, label: 'Toutes les 30 min' },
+  { value: 60, label: 'Toutes les heures' },
+  { value: 180, label: 'Toutes les 3 heures' },
+  { value: 360, label: 'Toutes les 6 heures' },
+  { value: 720, label: 'Toutes les 12 heures' },
+  { value: 1440, label: 'Une fois par jour (24 h)' },
+];
+
+function formatDateTimeFr(iso: string | null): string {
+  if (!iso) return '—';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return '—';
+  return parsed.toLocaleString('fr-FR', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function RobotsWorkspace({
   stats,
   config,
   robotStatus,
+  notifications,
+  supabaseStatus,
+  supabaseChecking,
+  onRefreshSupabase,
+  onOpenSupabaseWindow,
   engineMode,
   onEngineModeChange,
   verifyDeadLinks,
@@ -66,17 +115,32 @@ export function RobotsWorkspace({
   onStopBatch,
   onStartHealthCheck,
   onTestSingleMovie,
+  onUpdateAutopilot,
+  onRunAutopilotNow,
+  onMarkNotificationsRead,
+  onClearNotifications,
 }: RobotsWorkspaceProps) {
   const [singleUrl, setSingleUrl] = useState('');
   const [singleLoading, setSingleLoading] = useState(false);
   const [singleResult, setSingleResult] = useState<SingleMovieTestResult | null>(null);
   const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [browserNotifPermission, setBrowserNotifPermission] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? window.Notification.permission
+      : 'unsupported',
+  );
 
-  const isBusy = robotStatus.status === 'running' || robotStatus.status === 'paused';
+  const isBusy =
+    robotStatus.status === 'running' ||
+    robotStatus.status === 'paused' ||
+    robotStatus.autopilot.runningCycle;
   const progressPct =
     robotStatus.total > 0
       ? Math.min(100, Math.round((robotStatus.current / robotStatus.total) * 100))
       : 0;
+
+  const { autopilot, unreadNotificationsCount } = robotStatus;
 
   const handleDiscover = async () => {
     setDiscoverLoading(true);
@@ -84,6 +148,34 @@ export function RobotsWorkspace({
       await onDiscoverSitemap();
     } finally {
       setDiscoverLoading(false);
+    }
+  };
+
+  const handleToggleAutopilot = async () => {
+    setAutopilotBusy(true);
+    try {
+      await onUpdateAutopilot({ enabled: !autopilot.enabled });
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
+  const handleRunCycleNow = async () => {
+    setAutopilotBusy(true);
+    try {
+      await onRunAutopilotNow();
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
+  const handleEnableBrowserNotifications = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    try {
+      const result = await window.Notification.requestPermission();
+      setBrowserNotifPermission(result);
+    } catch {
+      // Ignore permission rejection
     }
   };
 
@@ -110,7 +202,7 @@ export function RobotsWorkspace({
             Poste de pilotage des robots
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Découverte Sitemap XML, extraction multi-lecteurs Playwright et surveillance des liens vidéo.
+            Autopilote 24/7 avec test automatique sur une fiche avant extraction complète et surveillance des liens vidéo.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
@@ -170,6 +262,294 @@ export function RobotsWorkspace({
               {stats.lecteurs_morts}
             </p>
           </div>
+        </div>
+      </section>
+
+      <SupabaseStatusBar
+        status={supabaseStatus}
+        checking={supabaseChecking}
+        onRefresh={onRefreshSupabase}
+        onOpenWindow={onOpenSupabaseWindow}
+      />
+
+      {/* Autopilote autonome 24/7 + Test initial automatique & Notifications */}
+      <section aria-label="Autopilote et notifications">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          {/* Panneau gauche : Pilotage Autonome 24/7 */}
+          <article className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6">
+            <div>
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Bot className="h-5 w-5 text-blue-600 shrink-0" aria-hidden="true" />
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Mode Autonome 24/7
+                    </h2>
+                    <p className="mt-0.5 text-xs font-medium">
+                      {autopilot.runningCycle ? (
+                        <span className="text-blue-700">Cycle autonome en cours d’exécution</span>
+                      ) : autopilot.enabled ? (
+                        <span className="text-emerald-700">Autopilote actif</span>
+                      ) : (
+                        <span className="text-slate-500">Autopilote en pause</span>
+                      )}
+                    </p>
+                  </div>
+                </div>
+
+                {(browserNotifPermission === 'default' || browserNotifPermission === 'granted') && (
+                  <button
+                    type="button"
+                    onClick={handleEnableBrowserNotifications}
+                    disabled={browserNotifPermission === 'granted'}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-default disabled:text-emerald-700 whitespace-nowrap shrink-0"
+                  >
+                    {browserNotifPermission === 'granted'
+                      ? 'Alertes navigateur actives'
+                      : 'Activer alertes navigateur'}
+                  </button>
+                )}
+              </div>
+
+              <p className="mt-3 text-sm leading-relaxed text-slate-600">
+                Le serveur enchaîne automatiquement le Sitemap, teste d’abord une fiche pour valider l’accès, puis extrait les nouveautés et contrôle les liens morts selon la fréquence choisie.
+              </p>
+
+              <div className="mt-4 space-y-3 border-t border-slate-100 pt-4 text-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <label htmlFor="autopilot-interval" className="font-medium text-slate-700">
+                    Fréquence des cycles
+                  </label>
+                  <select
+                    id="autopilot-interval"
+                    value={autopilot.intervalMinutes}
+                    disabled={autopilotBusy}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      void onUpdateAutopilot({ interval_minutes: val });
+                    }}
+                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
+                  >
+                    {INTERVAL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={autopilot.runHealthCheck}
+                    disabled={autopilotBusy}
+                    onChange={(e) => {
+                      void onUpdateAutopilot({ run_health_check: e.target.checked });
+                    }}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Vérifier automatiquement les liens actifs après l’extraction</span>
+                </label>
+
+                <dl className="grid grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <dt className="text-slate-500">Dernier cycle</dt>
+                    <dd className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-slate-900">
+                      {formatDateTimeFr(autopilot.lastRunAt)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-slate-500">Prochain cycle</dt>
+                    <dd className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-blue-700">
+                      {autopilot.enabled ? formatDateTimeFr(autopilot.nextRunAt) : 'En pause'}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+
+            <div className="mt-6 flex flex-col gap-2 sm:flex-row">
+              <button
+                type="button"
+                onClick={handleToggleAutopilot}
+                disabled={autopilotBusy}
+                className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+              >
+                {autopilot.enabled ? 'Mettre en pause' : 'Activer 24/7'}
+              </button>
+              <button
+                type="button"
+                onClick={handleRunCycleNow}
+                disabled={isBusy || autopilotBusy}
+                className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 ${autopilot.runningCycle ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {autopilot.runningCycle
+                    ? 'Cycle autonome en cours...'
+                    : 'Exécuter un cycle maintenant'}
+                </span>
+              </button>
+            </div>
+          </article>
+
+          {/* Panneau droit : Test initial automatique & Notifications */}
+          <article className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6">
+            <div>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Bell className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    Test automatique &amp; Notifications
+                  </h2>
+                </div>
+                <span className="font-mono text-xs font-medium tabular-nums text-slate-600">
+                  {unreadNotificationsCount > 0
+                    ? `${unreadNotificationsCount} non lue(s)`
+                    : 'À jour'}
+                </span>
+              </div>
+
+              {/* Résultat du dernier test automatique sur la 1ère fiche */}
+              <div className="mt-4">
+                {autopilot.preflight ? (
+                  <div
+                    className={`rounded-lg border p-3.5 text-xs ${
+                      autopilot.preflight.ok
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                        : 'border-amber-200 bg-amber-50 text-amber-950'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      {autopilot.preflight.ok ? (
+                        <CheckCircle2
+                          className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <AlertTriangle
+                          className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="font-semibold">{autopilot.preflight.title}</p>
+                          <span className="font-mono text-[11px] tabular-nums opacity-75">
+                            {formatDateTimeFr(autopilot.preflight.testedAt)}
+                          </span>
+                        </div>
+                        <p className="mt-1 leading-relaxed">{autopilot.preflight.message}</p>
+                        {autopilot.preflight.url && (
+                          <p className="mt-1 truncate font-mono text-[11px] opacity-80">
+                            Fiche testée : {autopilot.preflight.url}
+                          </p>
+                        )}
+                        {!autopilot.preflight.ok && autopilot.preflight.actionHint && (
+                          <p className="mt-2 border-t border-amber-200/80 pt-2 font-medium text-amber-950">
+                            À régler : {autopilot.preflight.actionHint}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
+                    Avant chaque lot, le robot teste automatiquement la 1ère fiche : s’il capture les lecteurs il poursuit, sinon il s’arrête et vous indique quoi corriger.
+                  </div>
+                )}
+              </div>
+
+              {/* Historique persistant des notifications */}
+              <div className="mt-4">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-700">
+                    Alertes récentes
+                  </span>
+                  <div className="flex items-center gap-3 text-xs">
+                    {unreadNotificationsCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void onMarkNotificationsRead()}
+                        className="font-medium text-blue-700 hover:underline"
+                      >
+                        Tout marquer lu
+                      </button>
+                    )}
+                    {notifications.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void onClearNotifications()}
+                        className="text-slate-500 hover:text-slate-800 hover:underline"
+                      >
+                        Effacer
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {notifications.length === 0 ? (
+                  <p className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-4 text-center text-xs text-slate-500">
+                    Aucune notification enregistrée pour le moment.
+                  </p>
+                ) : (
+                  <ul className="max-h-48 space-y-2 overflow-y-auto pr-1">
+                    {notifications.slice(0, 8).map((item) => {
+                      const levelClass =
+                        item.level === 'success'
+                          ? 'text-emerald-700'
+                          : item.level === 'error'
+                            ? 'text-red-700'
+                            : item.level === 'warning'
+                              ? 'text-amber-700'
+                              : 'text-blue-700';
+                      const levelLabel =
+                        item.level === 'success'
+                          ? 'Succès'
+                          : item.level === 'error'
+                            ? 'Échec'
+                            : item.level === 'warning'
+                              ? 'À régler'
+                              : 'Info';
+                      return (
+                        <li
+                          key={item.id}
+                          className={`rounded-lg border px-3 py-2.5 text-xs ${
+                            item.read
+                              ? 'border-slate-200 bg-white'
+                              : 'border-blue-200 bg-blue-50/40'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className={`font-semibold shrink-0 ${levelClass}`}>
+                                {levelLabel}
+                              </span>
+                              <span className="truncate font-medium text-slate-900">
+                                {item.title}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
+                              {formatDateTimeFr(item.created_at)}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-slate-600">{item.message}</p>
+                          {item.action_hint && (
+                            <p className="mt-1 font-medium text-slate-800">
+                              À régler : {item.action_hint}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </article>
         </div>
       </section>
 

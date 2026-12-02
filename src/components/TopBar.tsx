@@ -1,9 +1,11 @@
-import type { AppTab, RobotStatusSnapshot } from '../types';
+import type { AppTab, RobotStatusSnapshot, SupabaseStatusSnapshot } from '../types';
 
 interface TopBarProps {
   activeTab: AppTab;
   onSelectTab: (tab: AppTab) => void;
   robotStatus: RobotStatusSnapshot;
+  supabaseStatus: SupabaseStatusSnapshot | null;
+  onOpenSupabaseWindow: () => void;
   onPrimaryAction: () => void;
 }
 
@@ -11,6 +13,8 @@ export function TopBar({
   activeTab,
   onSelectTab,
   robotStatus,
+  supabaseStatus,
+  onOpenSupabaseWindow,
   onPrimaryAction,
 }: TopBarProps) {
   const isBusy = robotStatus.status === 'running' || robotStatus.status === 'paused';
@@ -20,6 +24,10 @@ export function TopBar({
     { id: 'catalog', label: 'Catalogue' },
     { id: 'deploy', label: 'Déploiement' },
   ];
+
+  const supaLabel = supabaseStatus?.ok
+    ? `Supabase (${supabaseStatus.lecteursCount})`
+    : 'Supabase';
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
@@ -55,7 +63,25 @@ export function TopBar({
           ))}
         </nav>
 
-        <div className="shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenSupabaseWindow}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs font-medium tabular-nums text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <span
+              className={
+                supabaseStatus?.ok
+                  ? 'text-emerald-700'
+                  : supabaseStatus?.configured
+                    ? 'text-red-700'
+                    : 'text-slate-700'
+              }
+            >
+              {supaLabel}
+            </span>
+          </button>
+
           <button
             type="button"
             onClick={onPrimaryAction}

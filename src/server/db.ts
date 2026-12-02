@@ -50,6 +50,41 @@ export interface CatalogStats {
   lecteurs_morts: number;
 }
 
+export interface SupabaseConnectionStatus {
+  ok: boolean;
+  configured: boolean;
+  projectHost: string | null;
+  filmsCount: number;
+  lecteursCount: number;
+  activeLecteursCount: number;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface AutopilotConfigRecord {
+  enabled: boolean;
+  interval_minutes: number;
+  run_health_check: boolean;
+  engine_mode: 'playwright' | 'http';
+  delay_min_sec: number;
+  delay_max_sec: number;
+  last_run_at: string | null;
+  next_run_at: string | null;
+}
+
+export interface RobotNotificationRecord {
+  id: number;
+  level: 'success' | 'warning' | 'error' | 'info';
+  stage: string;
+  title: string;
+  message: string;
+  action_hint: string | null;
+  tested_url: string | null;
+  players_found: number | null;
+  read: boolean;
+  created_at: string;
+}
+
 export interface PlayerUpsertInput {
   nom_serveur: string;
   fournisseur?: string;
@@ -125,10 +160,47 @@ export class MovieStorage {
         UNIQUE (film_id, url_iframe)
       );
 
+      CREATE TABLE IF NOT EXISTS autopilot_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 1,
+        interval_minutes INTEGER NOT NULL DEFAULT 360,
+        run_health_check INTEGER NOT NULL DEFAULT 1,
+        engine_mode TEXT NOT NULL DEFAULT 'playwright',
+        delay_min_sec REAL NOT NULL DEFAULT 2,
+        delay_max_sec REAL NOT NULL DEFAULT 4,
+        last_run_at TEXT,
+        next_run_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS robot_notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        level TEXT NOT NULL CHECK (level IN ('success', 'warning', 'error', 'info')),
+        stage TEXT NOT NULL,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        action_hint TEXT,
+        tested_url TEXT,
+        players_found INTEGER,
+        read INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_films_url_source ON films(url_source);
       CREATE INDEX IF NOT EXISTS idx_lecteurs_film_id ON lecteurs(film_id);
       CREATE INDEX IF NOT EXISTS idx_lecteurs_statut ON lecteurs(statut);
+      CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON robot_notifications(created_at DESC);
     `);
+
+    const defaultEnabled = process.env.AUTO_PILOT_ENABLED === 'false' ? 0 : 1;
+    const rawInterval = Number(process.env.AUTO_PILOT_INTERVAL_MINUTES || 360);
+    const defaultInterval = Number.isFinite(rawInterval) && rawInterval >= 5 ? Math.round(rawInterval) : 360;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO autopilot_config (
+          id, enabled, interval_minutes, run_health_check, engine_mode, delay_min_sec, delay_max_sec
+        ) VALUES (1, ?, ?, 1, 'playwright', 2, 4)`,
+      )
+      .run(defaultEnabled, defaultInterval);
   }
 
   private runMigrationsAndNormalizeExisting(): void {
@@ -393,25 +465,94 @@ export class MovieStorage {
     return headers;
   }
 
-  async testSupabaseConnection(): Promise<{ ok: boolean; filmsCount?: number; error?: string }> {
-    if (!this.supabaseUrl || !this.supabaseKey) {
-      return { ok: false, error: 'SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY non configuré.' };
-    }
-    try {
-      const resp = await fetch(`${this.supabaseUrl}/rest/v1/films?select=id&limit=1`, {
-        headers: this.supabaseHeaders('count=exact'),
-      });
-      if (!resp.ok) {
-        const errText = await resp.text().catch(() => '');
-        return { ok: false, error: `HTTP ${resp.status} ${errText.slice(0, 140)}`.trim() };
+  private parseExactCount(resp: Response): number {
+    const range = resp.headers.get('content-range') || '';
+    const totalPart = range.split('/')[1];
+    return totalPart && /^\d+$/.test(totalPart) ? Number(totalPart) : 0;
+  }
+
+  async testSupabaseConnection(): Promise<SupabaseConnectionStatus> {
+    const checkedAt = new Date().toISOString();
+    let projectHost: string | null = null;
+    if (this.supabaseUrl) {
+      try {
+        projectHost = new URL(this.supabaseUrl).host;
+      } catch {
+        projectHost = null;
       }
-      const range = resp.headers.get('content-range') || '';
-      const totalPart = range.split('/')[1];
-      const filmsCount = totalPart && /^\d+$/.test(totalPart) ? Number(totalPart) : undefined;
-      return { ok: true, filmsCount };
+    }
+
+    if (!this.supabaseUrl || !this.supabaseKey) {
+      return {
+        ok: false,
+        configured: false,
+        projectHost,
+        filmsCount: 0,
+        lecteursCount: 0,
+        activeLecteursCount: 0,
+        checkedAt,
+        error: 'Variables SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY non configurées.',
+      };
+    }
+
+    try {
+      const [filmsResp, lectResp, activeResp] = await Promise.all([
+        fetch(`${this.supabaseUrl}/rest/v1/films?select=id&limit=1`, {
+          headers: this.supabaseHeaders('count=exact'),
+        }),
+        fetch(`${this.supabaseUrl}/rest/v1/lecteurs?select=id&limit=1`, {
+          headers: this.supabaseHeaders('count=exact'),
+        }),
+        fetch(`${this.supabaseUrl}/rest/v1/lecteurs?select=id&statut=eq.actif&limit=1`, {
+          headers: this.supabaseHeaders('count=exact'),
+        }),
+      ]);
+
+      if (!filmsResp.ok) {
+        const errText = await filmsResp.text().catch(() => '');
+        return {
+          ok: false,
+          configured: true,
+          projectHost,
+          filmsCount: 0,
+          lecteursCount: 0,
+          activeLecteursCount: 0,
+          checkedAt,
+          error: `Table films HTTP ${filmsResp.status} ${errText.slice(0, 140)}`.trim(),
+        };
+      }
+      if (!lectResp.ok) {
+        const errText = await lectResp.text().catch(() => '');
+        return {
+          ok: false,
+          configured: true,
+          projectHost,
+          filmsCount: this.parseExactCount(filmsResp),
+          lecteursCount: 0,
+          activeLecteursCount: 0,
+          checkedAt,
+          error: `Table lecteurs HTTP ${lectResp.status} ${errText.slice(0, 140)}`.trim(),
+        };
+      }
+
+      return {
+        ok: true,
+        configured: true,
+        projectHost,
+        filmsCount: this.parseExactCount(filmsResp),
+        lecteursCount: this.parseExactCount(lectResp),
+        activeLecteursCount: activeResp.ok ? this.parseExactCount(activeResp) : 0,
+        checkedAt,
+      };
     } catch (err) {
       return {
         ok: false,
+        configured: true,
+        projectHost,
+        filmsCount: 0,
+        lecteursCount: 0,
+        activeLecteursCount: 0,
+        checkedAt,
         error: err instanceof Error ? err.message : 'Erreur réseau Supabase',
       };
     }
@@ -1085,5 +1226,170 @@ export class MovieStorage {
       );
       this.saveLecteurs(filmId, entry.lecteurs);
     }
+  }
+
+  getAutopilotConfig(): AutopilotConfigRecord {
+    const row = this.db
+      .prepare('SELECT * FROM autopilot_config WHERE id = 1')
+      .get() as {
+      enabled: number;
+      interval_minutes: number;
+      run_health_check: number;
+      engine_mode: string;
+      delay_min_sec: number;
+      delay_max_sec: number;
+      last_run_at: string | null;
+      next_run_at: string | null;
+    };
+
+    return {
+      enabled: Boolean(row.enabled),
+      interval_minutes: Number(row.interval_minutes) || 360,
+      run_health_check: Boolean(row.run_health_check),
+      engine_mode: row.engine_mode === 'http' ? 'http' : 'playwright',
+      delay_min_sec: Number(row.delay_min_sec) || 2,
+      delay_max_sec: Number(row.delay_max_sec) || 4,
+      last_run_at: row.last_run_at || null,
+      next_run_at: row.next_run_at || null,
+    };
+  }
+
+  updateAutopilotConfig(partial: Partial<AutopilotConfigRecord>): AutopilotConfigRecord {
+    const curr = this.getAutopilotConfig();
+    const enabled = partial.enabled !== undefined ? (partial.enabled ? 1 : 0) : curr.enabled ? 1 : 0;
+    const interval =
+      partial.interval_minutes !== undefined
+        ? Math.max(5, Math.min(10080, Math.round(Number(partial.interval_minutes) || 360)))
+        : curr.interval_minutes;
+    const runHealthCheck =
+      partial.run_health_check !== undefined
+        ? partial.run_health_check
+          ? 1
+          : 0
+        : curr.run_health_check
+          ? 1
+          : 0;
+    const engineMode =
+      partial.engine_mode === 'http' || partial.engine_mode === 'playwright'
+        ? partial.engine_mode
+        : curr.engine_mode;
+    const delayMin =
+      partial.delay_min_sec !== undefined
+        ? Math.max(0.5, Number(partial.delay_min_sec) || 2)
+        : curr.delay_min_sec;
+    const delayMax =
+      partial.delay_max_sec !== undefined
+        ? Math.max(delayMin, Number(partial.delay_max_sec) || 4)
+        : Math.max(delayMin, curr.delay_max_sec);
+    const lastRunAt = partial.last_run_at !== undefined ? partial.last_run_at : curr.last_run_at;
+    const nextRunAt = partial.next_run_at !== undefined ? partial.next_run_at : curr.next_run_at;
+
+    this.db
+      .prepare(
+        `UPDATE autopilot_config
+         SET enabled = ?, interval_minutes = ?, run_health_check = ?,
+             engine_mode = ?, delay_min_sec = ?, delay_max_sec = ?,
+             last_run_at = ?, next_run_at = ?
+         WHERE id = 1`,
+      )
+      .run(
+        enabled,
+        interval,
+        runHealthCheck,
+        engineMode,
+        delayMin,
+        delayMax,
+        lastRunAt,
+        nextRunAt,
+      );
+
+    return this.getAutopilotConfig();
+  }
+
+  addNotification(input: {
+    level: 'success' | 'warning' | 'error' | 'info';
+    stage: string;
+    title: string;
+    message: string;
+    action_hint?: string | null;
+    tested_url?: string | null;
+    players_found?: number | null;
+  }): RobotNotificationRecord {
+    const nowIso = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO robot_notifications (
+          level, stage, title, message, action_hint, tested_url, players_found, read, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        input.level,
+        input.stage,
+        input.title,
+        input.message,
+        input.action_hint ?? null,
+        input.tested_url ?? null,
+        input.players_found ?? null,
+        nowIso,
+      );
+
+    // Conserver les 100 dernières notifications max
+    this.db.exec(
+      `DELETE FROM robot_notifications WHERE id NOT IN (
+        SELECT id FROM robot_notifications ORDER BY id DESC LIMIT 100
+      )`,
+    );
+
+    const insertedId = Number(res.lastInsertRowid);
+    const row = this.db
+      .prepare('SELECT * FROM robot_notifications WHERE id = ?')
+      .get(insertedId) as {
+      id: number;
+      level: 'success' | 'warning' | 'error' | 'info';
+      stage: string;
+      title: string;
+      message: string;
+      action_hint: string | null;
+      tested_url: string | null;
+      players_found: number | null;
+      read: number;
+      created_at: string;
+    };
+
+    return {
+      ...row,
+      read: Boolean(row.read),
+    };
+  }
+
+  listNotifications(limit = 30): RobotNotificationRecord[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
+    const rows = this.db
+      .prepare('SELECT * FROM robot_notifications ORDER BY id DESC LIMIT ?')
+      .all(safeLimit) as Array<{
+      id: number;
+      level: 'success' | 'warning' | 'error' | 'info';
+      stage: string;
+      title: string;
+      message: string;
+      action_hint: string | null;
+      tested_url: string | null;
+      players_found: number | null;
+      read: number;
+      created_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      ...r,
+      read: Boolean(r.read),
+    }));
+  }
+
+  markAllNotificationsRead(): void {
+    this.db.exec('UPDATE robot_notifications SET read = 1 WHERE read = 0');
+  }
+
+  clearNotifications(): void {
+    this.db.exec('DELETE FROM robot_notifications');
   }
 }

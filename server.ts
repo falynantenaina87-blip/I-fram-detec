@@ -24,6 +24,7 @@ async function startServer(): Promise<void> {
     }
   }
   const orchestrator = new RobotOrchestrator(storage);
+  orchestrator.startAutopilotTimer();
 
   // -------------------------------------------------------------------------
   // API ROUTES
@@ -38,7 +39,7 @@ async function startServer(): Promise<void> {
 
   app.get('/api/config/test-supabase', async (_req: Request, res: Response) => {
     const result = await storage.testSupabaseConnection();
-    res.status(result.ok ? 200 : 400).json(result);
+    res.json(result);
   });
 
   app.post('/api/catalog/sync-supabase', async (_req: Request, res: Response) => {
@@ -217,6 +218,50 @@ async function startServer(): Promise<void> {
         error: err instanceof Error ? err.message : 'Impossible de démarrer la vérification',
       });
     }
+  });
+
+  app.post('/api/robots/autopilot/config', (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const updated = orchestrator.updateAutopilotSettings({
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      interval_minutes:
+        typeof body.interval_minutes === 'number' ? body.interval_minutes : undefined,
+      run_health_check:
+        typeof body.run_health_check === 'boolean' ? body.run_health_check : undefined,
+      engine_mode:
+        body.engine_mode === 'http' || body.engine_mode === 'playwright'
+          ? body.engine_mode
+          : undefined,
+      delay_min_sec: typeof body.delay_min_sec === 'number' ? body.delay_min_sec : undefined,
+      delay_max_sec: typeof body.delay_max_sec === 'number' ? body.delay_max_sec : undefined,
+    });
+    res.json({ ok: true, config: updated, status: orchestrator.getStatusSnapshot() });
+  });
+
+  app.post('/api/robots/autopilot/run-now', (_req: Request, res: Response) => {
+    try {
+      orchestrator.triggerAutonomousCycleNow();
+      res.json({ ok: true, status: orchestrator.getStatusSnapshot() });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Cycle autonome déjà en cours',
+      });
+    }
+  });
+
+  app.get('/api/notifications', (_req: Request, res: Response) => {
+    res.json({ notifications: storage.listNotifications(30) });
+  });
+
+  app.post('/api/notifications/read-all', (_req: Request, res: Response) => {
+    storage.markAllNotificationsRead();
+    res.json({ ok: true, notifications: storage.listNotifications(30) });
+  });
+
+  app.delete('/api/notifications', (_req: Request, res: Response) => {
+    storage.clearNotifications();
+    res.json({ ok: true, notifications: [] });
   });
 
   // -------------------------------------------------------------------------

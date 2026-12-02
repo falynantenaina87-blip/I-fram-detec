@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import type { RuntimeConfigStatus } from '../types';
+import type { RuntimeConfigStatus, SupabaseStatusSnapshot } from '../types';
 
 interface DeployConfigViewProps {
   config: RuntimeConfigStatus;
-  onTestSupabase: () => Promise<{ ok: boolean; filmsCount?: number; error?: string }>;
+  onTestSupabase: () => Promise<SupabaseStatusSnapshot>;
   onSyncSupabase: () => Promise<{
     filmsSynced: number;
     lecteursSynced: number;
@@ -28,6 +28,15 @@ const SUPABASE_SQL_SNIPPET = `CREATE TABLE IF NOT EXISTS public.films (
   date_ajout TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.films ADD COLUMN IF NOT EXISTS media_type TEXT NOT NULL DEFAULT 'film';
+ALTER TABLE public.films ADD COLUMN IF NOT EXISTS titre_serie TEXT;
+ALTER TABLE public.films ADD COLUMN IF NOT EXISTS saison INTEGER;
+ALTER TABLE public.films ADD COLUMN IF NOT EXISTS episode INTEGER;
+ALTER TABLE public.films ADD COLUMN IF NOT EXISTS code_episode TEXT;
+ALTER TABLE public.films ADD COLUMN IF NOT EXISTS annee INTEGER;
+ALTER TABLE public.films ADD COLUMN IF NOT EXISTS slug TEXT;
+ALTER TABLE public.films ADD COLUMN IF NOT EXISTS cle_tri TEXT;
+
 CREATE TABLE IF NOT EXISTS public.lecteurs (
   id BIGSERIAL PRIMARY KEY,
   film_id BIGINT NOT NULL REFERENCES public.films(id) ON DELETE CASCADE,
@@ -38,7 +47,16 @@ CREATE TABLE IF NOT EXISTS public.lecteurs (
   statut TEXT NOT NULL DEFAULT 'actif' CHECK (statut IN ('actif', 'mort')),
   date_verification TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (film_id, url_iframe)
-);`;
+);
+
+ALTER TABLE public.lecteurs ADD COLUMN IF NOT EXISTS fournisseur TEXT NOT NULL DEFAULT 'Iframe';
+
+CREATE INDEX IF NOT EXISTS idx_films_url_source ON public.films(url_source);
+CREATE INDEX IF NOT EXISTS idx_films_tmdb_id ON public.films(tmdb_id);
+CREATE INDEX IF NOT EXISTS idx_films_media_type ON public.films(media_type);
+CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON public.films(cle_tri);
+CREATE INDEX IF NOT EXISTS idx_lecteurs_film_id ON public.lecteurs(film_id);
+CREATE INDEX IF NOT EXISTS idx_lecteurs_statut ON public.lecteurs(statut);`;
 
 export function DeployConfigView({
   config,
@@ -78,6 +96,13 @@ export function DeployConfigView({
         ? 'Clé serveur détectée'
         : 'Optionnel — gardée exclusivement côté serveur',
     },
+    {
+      key: 'ALERT_WEBHOOK_URL',
+      present: config.webhookConfigured,
+      detail: config.webhookConfigured
+        ? 'Webhook d’alerte actif (reçoit un JSON si le test initial échoue ou réussit)'
+        : 'Optionnel — URL Discord, Slack ou ntfy pour recevoir les alertes à distance',
+    },
   ];
 
   const handleTest = async () => {
@@ -87,7 +112,7 @@ export function DeployConfigView({
       const res = await onTestSupabase();
       if (res.ok) {
         setFeedback(
-          `Connexion Supabase validée (${res.filmsCount ?? 0} film(s) déjà présent(s) dans public.films).`,
+          `Connexion Supabase validée (${res.lecteursCount} flux dont ${res.activeLecteursCount} actif(s), répartis sur ${res.filmsCount} fiche(s)).`,
         );
       } else {
         setFeedback(`Connexion Supabase impossible : ${res.error || 'erreur inconnue'}`);
@@ -211,6 +236,12 @@ export function DeployConfigView({
               <dt className="font-medium text-slate-700">Start Command</dt>
               <dd className="mt-1 rounded-md bg-slate-950 px-3 py-2 font-mono text-slate-100">
                 NODE_ENV=production node server.ts
+              </dd>
+            </div>
+            <div>
+              <dt className="font-medium text-slate-700">Autopilote 24/7 (optionnel)</dt>
+              <dd className="mt-1 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-slate-700">
+                AUTO_PILOT_ENABLED=true · AUTO_PILOT_INTERVAL_MINUTES=360
               </dd>
             </div>
           </dl>

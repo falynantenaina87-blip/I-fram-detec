@@ -2,9 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as cheerio from 'cheerio';
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright-core';
-import type { MovieStorage, PlayerUpsertInput } from './db.ts';
+import type {
+  AutopilotConfigRecord,
+  MovieStorage,
+  PlayerUpsertInput,
+  RobotNotificationRecord,
+} from './db.ts';
 import {
   classifyAndNormalizeMedia,
+  diagnosePreflightFailure,
   evaluateDeadLinkResponse,
   extractIframeFromPayload,
   extractResolveParamsFromUrl,
@@ -35,6 +41,7 @@ export interface RobotRuntimeConfig {
   cookieCount: number;
   supabaseConfigured: boolean;
   chromiumAvailable: boolean;
+  webhookConfigured: boolean;
 }
 
 export interface BatchScrapeOptions {
@@ -43,6 +50,31 @@ export interface BatchScrapeOptions {
   forceRescan: boolean;
   delayMinSec: number;
   delayMaxSec: number;
+  autoPreflight?: boolean;
+}
+
+export interface PreflightTestSnapshot {
+  ok: boolean;
+  titre?: string;
+  url?: string;
+  playersCount: number;
+  title: string;
+  message: string;
+  actionHint?: string;
+  testedAt: string;
+}
+
+export interface AutopilotStatusSnapshot {
+  enabled: boolean;
+  runningCycle: boolean;
+  intervalMinutes: number;
+  runHealthCheck: boolean;
+  engineMode: 'playwright' | 'http';
+  delayMinSec: number;
+  delayMaxSec: number;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  preflight: PreflightTestSnapshot | null;
 }
 
 export interface RobotStatusSnapshot {
@@ -61,6 +93,8 @@ export interface RobotStatusSnapshot {
     pendingUpdateCount: number;
     lastDiscoveredAt: string | null;
   };
+  autopilot: AutopilotStatusSnapshot;
+  unreadNotificationsCount: number;
   logs: string[];
 }
 
@@ -141,10 +175,69 @@ export class RobotOrchestrator {
   private logs: string[] = [];
   private pauseRequested = false;
   private stopRequested = false;
+  private autopilotTimer: ReturnType<typeof setTimeout> | null = null;
+  private autopilotRunning = false;
+  private preflightResult: PreflightTestSnapshot | null = null;
 
   constructor(db: MovieStorage) {
     this.db = db;
     this.addLog('Robots initialisés et prêts.');
+  }
+
+  private getWebhookUrl(): string | null {
+    const raw = (process.env.ALERT_WEBHOOK_URL || '').trim();
+    if (!raw) return null;
+    try {
+      return validatePublicHttpUrl(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  private async notifyUser(input: {
+    level: 'success' | 'warning' | 'error' | 'info';
+    stage: string;
+    title: string;
+    message: string;
+    actionHint?: string | null;
+    testedUrl?: string | null;
+    playersFound?: number | null;
+    sendWebhook?: boolean;
+  }): Promise<RobotNotificationRecord> {
+    const record = this.db.addNotification({
+      level: input.level,
+      stage: input.stage,
+      title: input.title,
+      message: input.message,
+      action_hint: input.actionHint ?? null,
+      tested_url: input.testedUrl ?? null,
+      players_found: input.playersFound ?? null,
+    });
+
+    this.addLog(
+      `[NOTIF ${input.level.toUpperCase()}] ${input.title} — ${input.message}${
+        input.actionHint ? ` | À régler : ${input.actionHint}` : ''
+      }`,
+    );
+
+    const webhookUrl = this.getWebhookUrl();
+    if (webhookUrl && input.sendWebhook !== false) {
+      const text = [
+        `[MediaIndex · ${input.level.toUpperCase()}] ${input.title}`,
+        input.message,
+        input.actionHint ? `Action recommandée : ${input.actionHint}` : '',
+        input.testedUrl ? `URL : ${input.testedUrl}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      void fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: text, text }),
+      }).catch(() => undefined);
+    }
+
+    return record;
   }
 
   private getSourceBaseUrl(): string | null {
@@ -186,6 +279,7 @@ export class RobotOrchestrator {
       cookieCount: parsedCookies.length,
       supabaseConfigured: this.db.isSupabaseConfigured(),
       chromiumAvailable: Boolean(detectChromiumExecutable()),
+      webhookConfigured: Boolean(this.getWebhookUrl()),
     };
   }
 
@@ -201,6 +295,10 @@ export class RobotOrchestrator {
     const pendingUpdateCount = this.discoveredEntries.filter((entry) =>
       this.db.needsUpdate(entry.url, entry.lastmod),
     ).length;
+    const autoCfg = this.db.getAutopilotConfig();
+    const unreadNotificationsCount = this.db
+      .listNotifications(50)
+      .filter((n) => !n.read).length;
 
     return {
       activeRobot: this.activeRobot,
@@ -218,6 +316,19 @@ export class RobotOrchestrator {
         pendingUpdateCount,
         lastDiscoveredAt: this.lastDiscoveredAt,
       },
+      autopilot: {
+        enabled: autoCfg.enabled,
+        runningCycle: this.autopilotRunning,
+        intervalMinutes: autoCfg.interval_minutes,
+        runHealthCheck: autoCfg.run_health_check,
+        engineMode: autoCfg.engine_mode,
+        delayMinSec: autoCfg.delay_min_sec,
+        delayMaxSec: autoCfg.delay_max_sec,
+        lastRunAt: autoCfg.last_run_at,
+        nextRunAt: autoCfg.next_run_at,
+        preflight: this.preflightResult,
+      },
+      unreadNotificationsCount,
       logs: [...this.logs],
     };
   }
@@ -964,19 +1075,35 @@ export class RobotOrchestrator {
     this.deadDetected = 0;
     this.currentUrl = '';
 
-    void this.runBatchLoop(options);
+    void this.runBatchLoop({ ...options, autoPreflight: options.autoPreflight ?? true });
   }
 
-  private async runBatchLoop(options: BatchScrapeOptions): Promise<void> {
+  private async runBatchLoop(options: BatchScrapeOptions): Promise<{ preflightOk: boolean }> {
     const entries = [...this.discoveredEntries];
     const usePlaywright =
       options.engineMode === 'playwright' && Boolean(detectChromiumExecutable());
+    const runPreflight = options.autoPreflight !== false;
+
+    this.activeRobot = 'extractor';
+    this.status = 'running';
+    this.pauseRequested = false;
+    this.stopRequested = false;
+    this.current = 0;
+    this.total = entries.length;
+    this.skipped = 0;
+    this.errors = 0;
+    this.playersSaved = 0;
+    this.deadDetected = 0;
+    this.currentUrl = '';
+
     this.addLog(
       `Robot Extracteur démarré (${usePlaywright ? 'Playwright Hybride' : 'HTTP/API Rapide'}) sur ${entries.length} fiches.`,
     );
 
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
+    let preflightChecked = !runPreflight;
+    let preflightOk = true;
 
     try {
       if (usePlaywright) {
@@ -984,6 +1111,10 @@ export class RobotOrchestrator {
         browser = launched.browser;
         context = launched.context;
       }
+
+      const pendingCountTotal = entries.filter(
+        (e) => options.forceRescan || this.db.needsUpdate(e.url, e.lastmod),
+      ).length;
 
       for (let i = 0; i < entries.length; i += 1) {
         if (this.stopRequested) {
@@ -1012,6 +1143,11 @@ export class RobotOrchestrator {
           continue;
         }
 
+        const isPreflightEntry = !preflightChecked;
+        if (isPreflightEntry) {
+          this.addLog(`Test automatique initial sur la 1ère fiche : ${entry.url}`);
+        }
+
         try {
           const extracted =
             usePlaywright && context
@@ -1021,6 +1157,37 @@ export class RobotOrchestrator {
                   options.verifyDeadLinks,
                 )
               : await this.extractMovieViaHttp(entry.url, options.verifyDeadLinks);
+
+          if (isPreflightEntry && extracted.lecteurs.length === 0) {
+            preflightChecked = true;
+            preflightOk = false;
+            this.errors += 1;
+            const diag = diagnosePreflightFailure({
+              playersCount: 0,
+              url: entry.url,
+            });
+            this.preflightResult = {
+              ok: false,
+              titre: extracted.titre,
+              url: entry.url,
+              playersCount: 0,
+              title: diag.title,
+              message: diag.message,
+              actionHint: diag.actionHint,
+              testedAt: new Date().toISOString(),
+            };
+            await this.notifyUser({
+              level: 'error',
+              stage: 'preflight',
+              title: diag.title,
+              message: diag.message,
+              actionHint: diag.actionHint,
+              testedUrl: entry.url,
+              playersFound: 0,
+            });
+            this.status = 'error';
+            return { preflightOk: false };
+          }
 
           const filmMeta = {
             media_type: extracted.mediaType,
@@ -1053,6 +1220,64 @@ export class RobotOrchestrator {
             filmMeta,
           );
 
+          if (isPreflightEntry) {
+            preflightChecked = true;
+            if (this.db.isSupabaseConfigured() && !syncRes.synced && syncRes.error) {
+              preflightOk = false;
+              this.errors += 1;
+              const diag = diagnosePreflightFailure({
+                playersCount: savedCount,
+                supabaseError: syncRes.error,
+                url: entry.url,
+              });
+              this.preflightResult = {
+                ok: false,
+                titre: extracted.titre,
+                url: entry.url,
+                playersCount: savedCount,
+                title: diag.title,
+                message: diag.message,
+                actionHint: diag.actionHint,
+                testedAt: new Date().toISOString(),
+              };
+              await this.notifyUser({
+                level: 'error',
+                stage: 'preflight',
+                title: diag.title,
+                message: diag.message,
+                actionHint: diag.actionHint,
+                testedUrl: entry.url,
+                playersFound: savedCount,
+              });
+              this.status = 'error';
+              return { preflightOk: false };
+            }
+
+            preflightOk = true;
+            const remaining = Math.max(0, pendingCountTotal - 1);
+            const msg =
+              remaining > 0
+                ? `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s). Le robot continue automatiquement sur ${remaining} fiche(s) restante(s).`
+                : `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s).`;
+            this.preflightResult = {
+              ok: true,
+              titre: extracted.titre,
+              url: entry.url,
+              playersCount: savedCount,
+              title: `Test initial réussi (${savedCount} lecteur(s))`,
+              message: msg,
+              testedAt: new Date().toISOString(),
+            };
+            await this.notifyUser({
+              level: 'success',
+              stage: 'preflight',
+              title: `Test initial réussi — ${extracted.titre}`,
+              message: msg,
+              testedUrl: entry.url,
+              playersFound: savedCount,
+            });
+          }
+
           const syncSuffix = this.db.isSupabaseConfigured()
             ? syncRes.synced
               ? ' · Supabase OK'
@@ -1064,11 +1289,38 @@ export class RobotOrchestrator {
           );
         } catch (err) {
           this.errors += 1;
-          this.addLog(
-            `Erreur [${this.current}/${this.total}] ${entry.url} : ${
-              err instanceof Error ? err.message : 'Échec'
-            }`,
-          );
+          const errMsg = err instanceof Error ? err.message : 'Échec';
+
+          if (isPreflightEntry) {
+            preflightChecked = true;
+            preflightOk = false;
+            const diag = diagnosePreflightFailure({
+              errorMessage: errMsg,
+              url: entry.url,
+            });
+            this.preflightResult = {
+              ok: false,
+              url: entry.url,
+              playersCount: 0,
+              title: diag.title,
+              message: diag.message,
+              actionHint: diag.actionHint,
+              testedAt: new Date().toISOString(),
+            };
+            await this.notifyUser({
+              level: 'error',
+              stage: 'preflight',
+              title: diag.title,
+              message: diag.message,
+              actionHint: diag.actionHint,
+              testedUrl: entry.url,
+              playersFound: 0,
+            });
+            this.status = 'error';
+            return { preflightOk: false };
+          }
+
+          this.addLog(`Erreur [${this.current}/${this.total}] ${entry.url} : ${errMsg}`);
         }
 
         if (i < entries.length - 1 && !this.stopRequested) {
@@ -1081,15 +1333,32 @@ export class RobotOrchestrator {
 
       if (!this.stopRequested) {
         this.status = 'completed';
-        this.addLog(
-          `Extraction terminée : ${this.playersSaved} lecteur(s) sauvé(s), ${this.skipped} ignoré(s), ${this.errors} erreur(s).`,
-        );
+        const summaryMsg = `Extraction terminée : ${this.playersSaved} lecteur(s) sauvé(s), ${this.skipped} ignoré(s), ${this.errors} erreur(s).`;
+        this.addLog(summaryMsg);
+        if (this.playersSaved > 0 || this.errors > 0) {
+          await this.notifyUser({
+            level: this.errors > 0 && this.playersSaved === 0 ? 'warning' : 'success',
+            stage: 'batch',
+            title: 'Cycle d’extraction terminé',
+            message: summaryMsg,
+            playersFound: this.playersSaved,
+          });
+        }
       }
+      return { preflightOk };
     } catch (err) {
       this.status = 'error';
-      this.addLog(
-        `Erreur critique Robot Extracteur : ${err instanceof Error ? err.message : 'Échec'}`,
-      );
+      const errMsg = err instanceof Error ? err.message : 'Échec';
+      this.addLog(`Erreur critique Robot Extracteur : ${errMsg}`);
+      const diag = diagnosePreflightFailure({ errorMessage: errMsg });
+      await this.notifyUser({
+        level: 'error',
+        stage: 'batch',
+        title: diag.title,
+        message: diag.message,
+        actionHint: diag.actionHint,
+      });
+      return { preflightOk: false };
     } finally {
       this.activeRobot = 'idle';
       this.currentUrl = '';
@@ -1212,6 +1481,194 @@ export class RobotOrchestrator {
       this.stopRequested = true;
       this.pauseRequested = false;
       this.addLog('Arrêt immédiat demandé.');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // AUTOPILOTE AUTONOME 24/7 + TEST INITIAL AUTOMATIQUE
+  // -------------------------------------------------------------------------
+  startAutopilotTimer(): void {
+    if (this.autopilotTimer) {
+      clearTimeout(this.autopilotTimer);
+      this.autopilotTimer = null;
+    }
+
+    const cfg = this.db.getAutopilotConfig();
+    if (!cfg.enabled) {
+      this.db.updateAutopilotConfig({ next_run_at: null });
+      return;
+    }
+
+    const initialDelayMs = cfg.last_run_at ? Math.max(60_000, cfg.interval_minutes * 60_000) : 5000;
+    const nextRunIso = new Date(Date.now() + initialDelayMs).toISOString();
+    this.db.updateAutopilotConfig({ next_run_at: nextRunIso });
+
+    this.autopilotTimer = setTimeout(() => {
+      void this.runAutonomousCycle(cfg.last_run_at ? 'schedule' : 'startup');
+    }, initialDelayMs);
+  }
+
+  updateAutopilotSettings(partial: Partial<AutopilotConfigRecord>): AutopilotConfigRecord {
+    const updated = this.db.updateAutopilotConfig(partial);
+    this.scheduleNextAutopilotRun(updated.enabled ? updated.interval_minutes : null);
+    this.addLog(
+      updated.enabled
+        ? `Autopilote activé (cycle toutes les ${updated.interval_minutes} min).`
+        : 'Autopilote mis en pause.',
+    );
+    return this.db.getAutopilotConfig();
+  }
+
+  private scheduleNextAutopilotRun(intervalMinutes: number | null): void {
+    if (this.autopilotTimer) {
+      clearTimeout(this.autopilotTimer);
+      this.autopilotTimer = null;
+    }
+    if (!intervalMinutes) {
+      this.db.updateAutopilotConfig({ next_run_at: null });
+      return;
+    }
+    const delayMs = Math.max(5, intervalMinutes) * 60_000;
+    const nextRunIso = new Date(Date.now() + delayMs).toISOString();
+    this.db.updateAutopilotConfig({ next_run_at: nextRunIso });
+    this.autopilotTimer = setTimeout(() => {
+      void this.runAutonomousCycle('schedule');
+    }, delayMs);
+  }
+
+  triggerAutonomousCycleNow(): void {
+    if (this.autopilotRunning || this.status === 'running' || this.status === 'paused') {
+      throw new Error('Un cycle ou un robot est déjà en cours d’exécution.');
+    }
+    void this.runAutonomousCycle('manual');
+  }
+
+  async runAutonomousCycle(trigger: 'startup' | 'schedule' | 'manual'): Promise<void> {
+    if (this.autopilotRunning || this.status === 'running' || this.status === 'paused') {
+      return;
+    }
+
+    const cfg = this.db.getAutopilotConfig();
+    if (!cfg.enabled && trigger !== 'manual') {
+      return;
+    }
+
+    this.autopilotRunning = true;
+    const triggerLabel =
+      trigger === 'startup' ? 'démarrage' : trigger === 'manual' ? 'manuel' : 'planifié';
+    this.addLog(`Autopilote : début du cycle (${triggerLabel}).`);
+
+    try {
+      const baseUrl = this.getSourceBaseUrl();
+      if (!baseUrl) {
+        const diag = diagnosePreflightFailure({ errorMessage: 'SOURCE_BASE_URL manquante' });
+        this.preflightResult = {
+          ok: false,
+          playersCount: 0,
+          title: diag.title,
+          message: diag.message,
+          actionHint: diag.actionHint,
+          testedAt: new Date().toISOString(),
+        };
+        const recent = this.db.listNotifications(5);
+        const alreadyWarned = recent.some(
+          (n) => n.stage === 'autopilot_config' && n.level === 'warning',
+        );
+        if (!alreadyWarned || trigger === 'manual') {
+          await this.notifyUser({
+            level: 'warning',
+            stage: 'autopilot_config',
+            title: diag.title,
+            message: diag.message,
+            actionHint: diag.actionHint,
+            sendWebhook: trigger === 'manual',
+          });
+        }
+        return;
+      }
+
+      // Étape 1 : Sitemap XML
+      try {
+        await this.discoverSitemap();
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Erreur Sitemap';
+        const diag = diagnosePreflightFailure({ errorMessage: errMsg, url: `${baseUrl}/sitemap_index.xml` });
+        this.preflightResult = {
+          ok: false,
+          url: `${baseUrl}/sitemap_index.xml`,
+          playersCount: 0,
+          title: diag.title,
+          message: diag.message,
+          actionHint: diag.actionHint,
+          testedAt: new Date().toISOString(),
+        };
+        await this.notifyUser({
+          level: 'error',
+          stage: 'sitemap',
+          title: diag.title,
+          message: diag.message,
+          actionHint: diag.actionHint,
+          testedUrl: `${baseUrl}/sitemap_index.xml`,
+        });
+        return;
+      }
+
+      const pendingCount = this.discoveredEntries.filter((e) =>
+        this.db.needsUpdate(e.url, e.lastmod),
+      ).length;
+
+      // Étape 2 : Test auto sur 1 fiche + extraction des fiches en attente
+      if (pendingCount === 0) {
+        this.preflightResult = {
+          ok: true,
+          playersCount: this.db.getStats().total_lecteurs,
+          title: 'Catalogue déjà à jour',
+          message: `${this.discoveredEntries.length} fiche(s) vérifiée(s) dans le sitemap, aucune nouvelle mise à jour détectée.`,
+          testedAt: new Date().toISOString(),
+        };
+        if (trigger === 'manual') {
+          await this.notifyUser({
+            level: 'info',
+            stage: 'autopilot',
+            title: 'Catalogue déjà à jour',
+            message: `${this.discoveredEntries.length} fiche(s) contrôlée(s), aucune nouvelle fiche à extraire.`,
+            sendWebhook: false,
+          });
+        }
+      } else {
+        const batchRes = await this.runBatchLoop({
+          engineMode: cfg.engine_mode,
+          verifyDeadLinks: true,
+          forceRescan: false,
+          delayMinSec: cfg.delay_min_sec,
+          delayMaxSec: cfg.delay_max_sec,
+          autoPreflight: true,
+        });
+        if (!batchRes.preflightOk) {
+          return;
+        }
+      }
+
+      // Étape 3 : Contrôle santé automatique sur les liens actifs réels
+      if (cfg.run_health_check && !this.stopRequested) {
+        const activeTargets = this.db
+          .getAllLecteurs()
+          .filter((l) => l.statut === 'actif' && !l.url_iframe.includes('.example.test'));
+        if (activeTargets.length > 0) {
+          this.activeRobot = 'health_check';
+          this.status = 'running';
+          this.current = 0;
+          this.total = activeTargets.length;
+          this.playersSaved = 0;
+          this.deadDetected = 0;
+          await this.runHealthCheckLoop(activeTargets);
+        }
+      }
+    } finally {
+      this.autopilotRunning = false;
+      const freshCfg = this.db.getAutopilotConfig();
+      this.db.updateAutopilotConfig({ last_run_at: new Date().toISOString() });
+      this.scheduleNextAutopilotRun(freshCfg.enabled ? freshCfg.interval_minutes : null);
     }
   }
 }

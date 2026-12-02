@@ -9,6 +9,18 @@ export interface RuntimeConfigStatus {
   cookieCount: number;
   supabaseConfigured: boolean;
   chromiumAvailable: boolean;
+  webhookConfigured: boolean;
+}
+
+export interface SupabaseStatusSnapshot {
+  ok: boolean;
+  configured: boolean;
+  projectHost: string | null;
+  filmsCount: number;
+  lecteursCount: number;
+  activeLecteursCount: number;
+  checkedAt: string | null;
+  error?: string;
 }
 
 export interface CatalogStats {
@@ -50,6 +62,43 @@ export interface FilmWithLecteurs {
   lecteurs: LecteurItem[];
 }
 
+export interface PreflightTestSnapshot {
+  ok: boolean;
+  titre?: string;
+  url?: string;
+  playersCount: number;
+  title: string;
+  message: string;
+  actionHint?: string;
+  testedAt: string;
+}
+
+export interface AutopilotStatusSnapshot {
+  enabled: boolean;
+  runningCycle: boolean;
+  intervalMinutes: number;
+  runHealthCheck: boolean;
+  engineMode: 'playwright' | 'http';
+  delayMinSec: number;
+  delayMaxSec: number;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  preflight: PreflightTestSnapshot | null;
+}
+
+export interface RobotNotificationItem {
+  id: number;
+  level: 'success' | 'warning' | 'error' | 'info';
+  stage: string;
+  title: string;
+  message: string;
+  action_hint: string | null;
+  tested_url: string | null;
+  players_found: number | null;
+  read: boolean;
+  created_at: string;
+}
+
 export interface RobotStatusSnapshot {
   activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check';
   status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
@@ -66,6 +115,8 @@ export interface RobotStatusSnapshot {
     pendingUpdateCount: number;
     lastDiscoveredAt: string | null;
   };
+  autopilot: AutopilotStatusSnapshot;
+  unreadNotificationsCount: number;
   logs: string[];
 }
 

@@ -30,6 +30,126 @@ export interface NormalizedPlayerInfo {
   langue: string;
 }
 
+export interface PreflightDiagnosis {
+  code:
+    | 'MISSING_SOURCE'
+    | 'CLOUDFLARE_OR_FORBIDDEN'
+    | 'NOT_FOUND'
+    | 'TIMEOUT_OR_NETWORK'
+    | 'NO_PLAYERS_FOUND'
+    | 'SUPABASE_SYNC_ERROR'
+    | 'CHROMIUM_MISSING'
+    | 'UNKNOWN_ERROR';
+  title: string;
+  message: string;
+  actionHint: string;
+}
+
+export function diagnosePreflightFailure(params: {
+  errorMessage?: string;
+  playersCount?: number;
+  supabaseError?: string;
+  url?: string;
+}): PreflightDiagnosis {
+  const err = (params.errorMessage || '').toLowerCase();
+  const supa = (params.supabaseError || '').trim();
+
+  if (supa) {
+    return {
+      code: 'SUPABASE_SYNC_ERROR',
+      title: 'Test bloqué : erreur d’écriture Supabase',
+      message: `Le test a extrait les lecteurs mais Supabase a refusé la sauvegarde (${supa}).`,
+      actionHint:
+        'Exécutez le script supabase_schema.sql dans le SQL Editor de Supabase et vérifiez SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY.',
+    };
+  }
+
+  if (err.includes('source_base_url') || err.includes('url source vide')) {
+    return {
+      code: 'MISSING_SOURCE',
+      title: 'Autopilote en attente : SOURCE_BASE_URL manquante',
+      message: 'Aucune URL de site source n’est définie sur le serveur.',
+      actionHint:
+        'Ajoutez la variable d’environnement SOURCE_BASE_URL (ex : https://votre-source.com) dans Render puis relancez le cycle.',
+    };
+  }
+
+  if (err.includes('chromium') || err.includes('binaire')) {
+    return {
+      code: 'CHROMIUM_MISSING',
+      title: 'Test bloqué : navigateur Chromium introuvable',
+      message: params.errorMessage || 'Le moteur Playwright n’a pas trouvé Chromium.',
+      actionHint:
+        'Vérifiez la commande de build Render (npx playwright-core install chromium) ou basculez le moteur sur HTTP / API Rapide.',
+    };
+  }
+
+  if (
+    err.includes('403') ||
+    err.includes('503') ||
+    err.includes('cloudflare') ||
+    err.includes('turnstile') ||
+    err.includes('attention required') ||
+    err.includes('just a moment') ||
+    err.includes('401')
+  ) {
+    return {
+      code: 'CLOUDFLARE_OR_FORBIDDEN',
+      title: 'Test bloqué : protection anti-bot / session expirée (HTTP 403/503)',
+      message:
+        'Le site source a bloqué la requête du robot (pare-feu Cloudflare ou cookie expiré). L’extraction du reste du catalogue est mise en pause.',
+      actionHint:
+        'Ouvrez le site source dans votre navigateur, résolvez le captcha éventuel, copiez les cookies frais (cf_clearance + session) dans SOURCE_COOKIE sur Render, puis relancez.',
+    };
+  }
+
+  if (err.includes('404') || err.includes('410')) {
+    return {
+      code: 'NOT_FOUND',
+      title: 'Test bloqué : fiche ou sitemap introuvable (HTTP 404/410)',
+      message: `L’URL testée (${params.url || 'cible'}) a renvoyé une erreur 404/410.`,
+      actionHint:
+        'Relancez le Robot Sitemap XML pour rafraîchir la liste des URLs valides et vérifiez SOURCE_BASE_URL.',
+    };
+  }
+
+  if (
+    err.includes('timeout') ||
+    err.includes('timed out') ||
+    err.includes('econnrefused') ||
+    err.includes('enotfound') ||
+    err.includes('fetch failed') ||
+    err.includes('network') ||
+    err.includes('abort')
+  ) {
+    return {
+      code: 'TIMEOUT_OR_NETWORK',
+      title: 'Test bloqué : site source injoignable ou délai dépassé',
+      message: params.errorMessage || 'La connexion au site source a expiré.',
+      actionHint:
+        'Vérifiez que SOURCE_BASE_URL est toujours valide (domaine non expiré/changé) et accessible depuis le serveur Render.',
+    };
+  }
+
+  if ((params.playersCount ?? 0) === 0 && !err) {
+    return {
+      code: 'NO_PLAYERS_FOUND',
+      title: 'Test bloqué : 0 lecteur détecté sur la fiche test',
+      message: `La fiche (${params.url || 'cible'}) s’est chargée mais aucun lien iframe n’a pu être extrait. L’extraction en lot est annulée par sécurité.`,
+      actionHint:
+        'Vérifiez que le moteur est réglé sur Playwright Hybride, renouvelez SOURCE_COOKIE si les lecteurs sont masqués aux visiteurs non connectés, ou testez l’URL manuellement.',
+    };
+  }
+
+  return {
+    code: 'UNKNOWN_ERROR',
+    title: 'Test bloqué : erreur imprévue lors du test initial',
+    message: params.errorMessage || 'Le test automatique sur la première fiche a échoué.',
+    actionHint:
+      'Consultez le journal en direct ci-dessous et vérifiez SOURCE_BASE_URL, SOURCE_COOKIE et l’état du site source.',
+  };
+}
+
 const DEAD_SIGNATURES = [
   'file is no longer available',
   'expired or has been delete',

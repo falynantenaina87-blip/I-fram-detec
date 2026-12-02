@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   classifyAndNormalizeMedia,
   detectLanguage,
+  diagnosePreflightFailure,
   evaluateDeadLinkResponse,
   extractIframeFromPayload,
   extractResolveParamsFromUrl,
@@ -243,4 +244,24 @@ test('isIgnoredIframeUrl and isContainerIframeUrl classify iframe URLs accuratel
   assert.equal(isIgnoredIframeUrl('https://player.example.test/e/abc123'), false);
   assert.equal(isContainerIframeUrl('https://host5.example.test/embed.php?id=123'), true);
   assert.equal(isContainerIframeUrl('https://player.example.test/e/abc123'), false);
+});
+
+test('diagnosePreflightFailure maps HTTP 403, 0 players, timeouts, and Supabase errors to actionable hints', () => {
+  const cf = diagnosePreflightFailure({ errorMessage: 'HTTP 403 lors du chargement de la fiche' });
+  assert.equal(cf.code, 'CLOUDFLARE_OR_FORBIDDEN');
+  assert.ok(cf.actionHint.includes('SOURCE_COOKIE'));
+
+  const empty = diagnosePreflightFailure({ playersCount: 0, url: 'https://source.example.test/film/a' });
+  assert.equal(empty.code, 'NO_PLAYERS_FOUND');
+  assert.ok(empty.actionHint.includes('Playwright'));
+
+  const supa = diagnosePreflightFailure({
+    playersCount: 3,
+    supabaseError: 'Supabase films HTTP 404 relation public.films does not exist',
+  });
+  assert.equal(supa.code, 'SUPABASE_SYNC_ERROR');
+  assert.ok(supa.actionHint.includes('supabase_schema.sql'));
+
+  const net = diagnosePreflightFailure({ errorMessage: 'fetch failed ECONNREFUSED' });
+  assert.equal(net.code, 'TIMEOUT_OR_NETWORK');
 });

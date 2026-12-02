@@ -1,15 +1,18 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { TopBar } from './components/TopBar';
 import { RobotsWorkspace } from './components/RobotsWorkspace';
 import { CatalogExplorer } from './components/CatalogExplorer';
 import { DeployConfigView } from './components/DeployConfigView';
+import { SupabaseStatusDialog } from './components/SupabaseStatusWindow';
 import type {
   AppTab,
   CatalogStats,
   FilmWithLecteurs,
+  RobotNotificationItem,
   RobotStatusSnapshot,
   RuntimeConfigStatus,
   SingleMovieTestResult,
+  SupabaseStatusSnapshot,
 } from './types';
 
 const INITIAL_STATS: CatalogStats = {
@@ -29,6 +32,7 @@ const INITIAL_CONFIG: RuntimeConfigStatus = {
   cookieCount: 0,
   supabaseConfigured: false,
   chromiumAvailable: false,
+  webhookConfigured: false,
 };
 
 const INITIAL_ROBOT_STATUS: RobotStatusSnapshot = {
@@ -47,6 +51,19 @@ const INITIAL_ROBOT_STATUS: RobotStatusSnapshot = {
     pendingUpdateCount: 0,
     lastDiscoveredAt: null,
   },
+  autopilot: {
+    enabled: true,
+    runningCycle: false,
+    intervalMinutes: 360,
+    runHealthCheck: true,
+    engineMode: 'playwright',
+    delayMinSec: 2,
+    delayMaxSec: 4,
+    lastRunAt: null,
+    nextRunAt: null,
+    preflight: null,
+  },
+  unreadNotificationsCount: 0,
   logs: [],
 };
 
@@ -55,6 +72,7 @@ export default function App() {
   const [stats, setStats] = useState<CatalogStats>(INITIAL_STATS);
   const [config, setConfig] = useState<RuntimeConfigStatus>(INITIAL_CONFIG);
   const [robotStatus, setRobotStatus] = useState<RobotStatusSnapshot>(INITIAL_ROBOT_STATUS);
+  const [notifications, setNotifications] = useState<RobotNotificationItem[]>([]);
 
   const [films, setFilms] = useState<FilmWithLecteurs[]>([]);
   const [languages, setLanguages] = useState<string[]>([]);
@@ -72,18 +90,102 @@ export default function App() {
   const [delayMaxSec, setDelayMaxSec] = useState(4);
 
   const [banner, setBanner] = useState<{ kind: 'error' | 'info'; message: string } | null>(null);
+  const [supabaseStatus, setSupabaseStatus] = useState<SupabaseStatusSnapshot | null>(null);
+  const [supabaseChecking, setSupabaseChecking] = useState(false);
+  const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
+  const [supabaseSyncing, setSupabaseSyncing] = useState(false);
+  const [supabaseSyncFeedback, setSupabaseSyncFeedback] = useState<string | null>(null);
+
+  const lastSeenNotifIdRef = useRef<number | null>(null);
+
+  const checkSupabaseStatus = useCallback(async (): Promise<SupabaseStatusSnapshot> => {
+    setSupabaseChecking(true);
+    try {
+      const res = await fetch('/api/config/test-supabase');
+      const data = (await res.json()) as SupabaseStatusSnapshot;
+      setSupabaseStatus(data);
+      return data;
+    } catch {
+      const fallback: SupabaseStatusSnapshot = {
+        ok: false,
+        configured: false,
+        projectHost: null,
+        filmsCount: 0,
+        lecteursCount: 0,
+        activeLecteursCount: 0,
+        checkedAt: new Date().toISOString(),
+        error: 'Impossible de contacter le serveur.',
+      };
+      setSupabaseStatus(fallback);
+      return fallback;
+    } finally {
+      setSupabaseChecking(false);
+    }
+  }, []);
+
+  const syncSupabaseNow = useCallback(async () => {
+    setSupabaseSyncing(true);
+    setSupabaseSyncFeedback(null);
+    try {
+      const res = await fetch('/api/catalog/sync-supabase', { method: 'POST' });
+      const data = (await res.json()) as {
+        filmsSynced: number;
+        lecteursSynced: number;
+        errors: string[];
+      };
+      if (data.errors.length === 0) {
+        setSupabaseSyncFeedback(
+          `Synchronisation terminée : ${data.filmsSynced} fiche(s) et ${data.lecteursSynced} flux envoyés.`,
+        );
+      } else {
+        setSupabaseSyncFeedback(`Synchronisation partielle : ${data.errors[0]}`);
+      }
+      await checkSupabaseStatus();
+      return data;
+    } finally {
+      setSupabaseSyncing(false);
+    }
+  }, [checkSupabaseStatus]);
 
   const fetchConfigAndRobotStatus = useCallback(async () => {
     try {
-      const [cfgRes, robotRes] = await Promise.all([
+      const [cfgRes, robotRes, notifRes] = await Promise.all([
         fetch('/api/config/status'),
         fetch('/api/robots/status'),
+        fetch('/api/notifications'),
       ]);
       if (cfgRes.ok) {
         setConfig((await cfgRes.json()) as RuntimeConfigStatus);
       }
       if (robotRes.ok) {
         setRobotStatus((await robotRes.json()) as RobotStatusSnapshot);
+      }
+      if (notifRes.ok) {
+        const notifData = (await notifRes.json()) as { notifications?: RobotNotificationItem[] };
+        const items = notifData.notifications || [];
+        setNotifications(items);
+
+        if (items.length > 0) {
+          const newest = items[0];
+          if (
+            lastSeenNotifIdRef.current !== null &&
+            newest.id > lastSeenNotifIdRef.current &&
+            !newest.read &&
+            typeof window !== 'undefined' &&
+            'Notification' in window &&
+            window.Notification.permission === 'granted'
+          ) {
+            try {
+              const body = newest.action_hint
+                ? `${newest.message} — À régler : ${newest.action_hint}`
+                : newest.message;
+              new window.Notification(`MediaIndex : ${newest.title}`, { body });
+            } catch {
+              // Ignore restricted notification contexts
+            }
+          }
+          lastSeenNotifIdRef.current = newest.id;
+        }
       }
     } catch {
       // Ignore transient polling hiccup
@@ -112,15 +214,20 @@ export default function App() {
 
   useEffect(() => {
     void fetchConfigAndRobotStatus();
-  }, [fetchConfigAndRobotStatus]);
+    void checkSupabaseStatus();
+  }, [fetchConfigAndRobotStatus, checkSupabaseStatus]);
 
   useEffect(() => {
     void fetchCatalog();
   }, [fetchCatalog]);
 
-  // Polling temps réel tant qu'un robot est actif
+  // Polling temps réel tant qu'un robot ou le cycle autonome est actif
   useEffect(() => {
-    if (robotStatus.status !== 'running' && robotStatus.status !== 'paused') {
+    const active =
+      robotStatus.status === 'running' ||
+      robotStatus.status === 'paused' ||
+      robotStatus.autopilot.runningCycle;
+    if (!active) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -128,7 +235,12 @@ export default function App() {
       void fetchCatalog();
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [robotStatus.status, fetchConfigAndRobotStatus, fetchCatalog]);
+  }, [
+    robotStatus.status,
+    robotStatus.autopilot.runningCycle,
+    fetchConfigAndRobotStatus,
+    fetchCatalog,
+  ]);
 
   const postAction = async (url: string, body?: Record<string, unknown>) => {
     setBanner(null);
@@ -150,11 +262,7 @@ export default function App() {
       await fetchConfigAndRobotStatus();
       return null;
     }
-    if (data.status) {
-      setRobotStatus(data.status);
-    } else {
-      await fetchConfigAndRobotStatus();
-    }
+    await fetchConfigAndRobotStatus();
     await fetchCatalog();
     return data;
   };
@@ -175,7 +283,10 @@ export default function App() {
       delayMaxSec,
     });
     if (res) {
-      setBanner({ kind: 'info', message: 'Robot Extracteur démarré.' });
+      setBanner({
+        kind: 'info',
+        message: 'Test initial automatique + extraction démarrés.',
+      });
     }
   };
 
@@ -196,6 +307,43 @@ export default function App() {
     if (res) {
       setBanner({ kind: 'info', message: 'Robot Contrôle Santé démarré.' });
     }
+  };
+
+  const handleUpdateAutopilot = async (partial: {
+    enabled?: boolean;
+    interval_minutes?: number;
+    run_health_check?: boolean;
+    engine_mode?: 'playwright' | 'http';
+    delay_min_sec?: number;
+    delay_max_sec?: number;
+  }) => {
+    const res = await postAction('/api/robots/autopilot/config', partial);
+    if (res) {
+      setBanner({
+        kind: 'info',
+        message: 'Paramètres de l’autopilote enregistrés.',
+      });
+    }
+  };
+
+  const handleRunAutopilotNow = async () => {
+    const res = await postAction('/api/robots/autopilot/run-now');
+    if (res) {
+      setBanner({
+        kind: 'info',
+        message: 'Cycle autonome complet lancé (Sitemap → Test 1 fiche → Extraction).',
+      });
+    }
+  };
+
+  const handleMarkNotificationsRead = async () => {
+    await fetch('/api/notifications/read-all', { method: 'POST' });
+    await fetchConfigAndRobotStatus();
+  };
+
+  const handleClearNotifications = async () => {
+    await fetch('/api/notifications', { method: 'DELETE' });
+    await fetchConfigAndRobotStatus();
   };
 
   const handleTestSingleMovie = async (url: string): Promise<SingleMovieTestResult | null> => {
@@ -263,6 +411,12 @@ export default function App() {
           setBanner(null);
         }}
         robotStatus={robotStatus}
+        supabaseStatus={supabaseStatus}
+        onOpenSupabaseWindow={() => {
+          setSupabaseSyncFeedback(null);
+          setSupabaseModalOpen(true);
+          void checkSupabaseStatus();
+        }}
         onPrimaryAction={handlePrimaryTopAction}
       />
 
@@ -292,6 +446,17 @@ export default function App() {
             stats={stats}
             config={config}
             robotStatus={robotStatus}
+            notifications={notifications}
+            supabaseStatus={supabaseStatus}
+            supabaseChecking={supabaseChecking}
+            onRefreshSupabase={async () => {
+              await checkSupabaseStatus();
+            }}
+            onOpenSupabaseWindow={() => {
+              setSupabaseSyncFeedback(null);
+              setSupabaseModalOpen(true);
+              void checkSupabaseStatus();
+            }}
             engineMode={engineMode}
             onEngineModeChange={setEngineMode}
             verifyDeadLinks={verifyDeadLinks}
@@ -311,6 +476,10 @@ export default function App() {
             onStopBatch={handleStopBatch}
             onStartHealthCheck={handleStartHealthCheck}
             onTestSingleMovie={handleTestSingleMovie}
+            onUpdateAutopilot={handleUpdateAutopilot}
+            onRunAutopilotNow={handleRunAutopilotNow}
+            onMarkNotificationsRead={handleMarkNotificationsRead}
+            onClearNotifications={handleClearNotifications}
           />
         )}
 
@@ -335,25 +504,27 @@ export default function App() {
         {activeTab === 'deploy' && (
           <DeployConfigView
             config={config}
-            onTestSupabase={async () => {
-              const res = await fetch('/api/config/test-supabase');
-              return (await res.json()) as {
-                ok: boolean;
-                filmsCount?: number;
-                error?: string;
-              };
-            }}
-            onSyncSupabase={async () => {
-              const res = await fetch('/api/catalog/sync-supabase', { method: 'POST' });
-              return (await res.json()) as {
-                filmsSynced: number;
-                lecteursSynced: number;
-                errors: string[];
-              };
-            }}
+            onTestSupabase={checkSupabaseStatus}
+            onSyncSupabase={syncSupabaseNow}
           />
         )}
       </main>
+
+      <SupabaseStatusDialog
+        open={supabaseModalOpen}
+        status={supabaseStatus}
+        checking={supabaseChecking}
+        syncing={supabaseSyncing}
+        syncFeedback={supabaseSyncFeedback}
+        onClose={() => setSupabaseModalOpen(false)}
+        onRefresh={async () => {
+          await checkSupabaseStatus();
+        }}
+        onSyncNow={async () => {
+          await syncSupabaseNow();
+        }}
+        onOpenDeployTab={() => setActiveTab('deploy')}
+      />
     </div>
   );
 }
