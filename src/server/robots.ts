@@ -4,10 +4,12 @@ import * as cheerio from 'cheerio';
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright-core';
 import type {
   AutopilotConfigRecord,
+  BackgroundSyncSnapshot,
   MovieStorage,
   PlayerUpsertInput,
   RobotNotificationRecord,
 } from './db.ts';
+import { ProgressTracker } from '../utils/progress.ts';
 import {
   classifyAndNormalizeMedia,
   diagnosePreflightFailure,
@@ -85,6 +87,7 @@ export interface AutopilotStatusSnapshot {
 export interface RobotStatusSnapshot {
   activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check';
   status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
+  hydrating: boolean;
   current: number;
   total: number;
   skipped: number;
@@ -94,6 +97,14 @@ export interface RobotStatusSnapshot {
   workersActive: number;
   workersConfigured: number;
   currentUrl: string;
+  timing: {
+    elapsedMs: number;
+    ratePerSec: number | null;
+    etaSeconds: number | null;
+    unitLabel: string;
+  };
+  hydrationProgress: BackgroundSyncSnapshot;
+  supabaseSyncProgress: BackgroundSyncSnapshot;
   sitemapSummary: {
     subSitemapsCount: number;
     totalDiscovered: number;
@@ -187,10 +198,105 @@ export class RobotOrchestrator {
   private autopilotTimer: ReturnType<typeof setTimeout> | null = null;
   private autopilotRunning = false;
   private preflightResult: PreflightTestSnapshot | null = null;
+  private cachedPendingUpdateCount = 0;
+  private cachedPendingCheckedAt = 0;
+  private hydrating = false;
+  private progressTracker = new ProgressTracker('éléments');
 
   constructor(db: MovieStorage) {
     this.db = db;
+    this.reloadSitemapFromStorage(true);
     this.addLog('Robots initialisés et prêts.');
+  }
+
+  setHydrating(val: boolean): void {
+    this.hydrating = val;
+  }
+
+  reloadSitemapFromStorage(silent = false): number {
+    const saved = this.db.loadDiscoveredSitemap();
+    if (saved.entries.length > 0) {
+      this.discoveredEntries = saved.entries.sort((a, b) =>
+        a.url.localeCompare(b.url, 'fr', { numeric: true }),
+      );
+      this.subSitemapsCount = saved.subSitemapsCount || 1;
+      this.lastDiscoveredAt = saved.lastDiscoveredAt;
+      this.recomputePendingUpdateCount();
+      if (!silent) {
+        this.addLog(
+          `Cache Sitemap restauré : ${this.discoveredEntries.length} fiche(s) prête(s) pour reprise.`,
+        );
+      }
+    }
+    return this.discoveredEntries.length;
+  }
+
+  getDiscoveredSitemapPayload(): {
+    subSitemapsCount: number;
+    lastDiscoveredAt: string | null;
+    entries: SitemapEntry[];
+  } {
+    return {
+      subSitemapsCount: this.subSitemapsCount,
+      lastDiscoveredAt: this.lastDiscoveredAt,
+      entries: [...this.discoveredEntries],
+    };
+  }
+
+  async importSitemapEntries(input: {
+    entries: SitemapEntry[];
+    subSitemapsCount?: number;
+    lastDiscoveredAt?: string | null;
+  }): Promise<RobotStatusSnapshot['sitemapSummary']> {
+    if (this.status === 'running' || this.status === 'paused') {
+      throw new Error('Impossible d’importer un sitemap pendant qu’un robot est actif.');
+    }
+    const seen = new Set<string>();
+    const cleaned: SitemapEntry[] = [];
+    for (const item of input.entries) {
+      const rawUrl = typeof item?.url === 'string' ? item.url.trim() : '';
+      if (!rawUrl || seen.has(rawUrl)) continue;
+      try {
+        const safeUrl = validatePublicHttpUrl(rawUrl);
+        seen.add(safeUrl);
+        cleaned.push({
+          url: safeUrl,
+          lastmod: typeof item.lastmod === 'string' && item.lastmod.trim() ? item.lastmod.trim() : null,
+        });
+      } catch {
+        // Ignorer les URLs invalides
+      }
+    }
+    if (cleaned.length === 0) {
+      throw new Error('Aucune URL valide trouvée dans le fichier Sitemap JSON.');
+    }
+
+    cleaned.sort((a, b) => a.url.localeCompare(b.url, 'fr', { numeric: true }));
+    this.discoveredEntries = cleaned;
+    this.subSitemapsCount =
+      Number.isFinite(Number(input.subSitemapsCount)) && Number(input.subSitemapsCount) > 0
+        ? Math.round(Number(input.subSitemapsCount))
+        : 1;
+    this.lastDiscoveredAt = input.lastDiscoveredAt || new Date().toISOString();
+    this.db.saveDiscoveredSitemap(this.discoveredEntries, this.subSitemapsCount, this.lastDiscoveredAt);
+    this.recomputePendingUpdateCount();
+    this.addLog(
+      `Sitemap importé et sauvegardé : ${this.discoveredEntries.length} fiche(s) (${this.cachedPendingUpdateCount} restante(s) à extraire).`,
+    );
+
+    if (this.db.isSupabaseConfigured()) {
+      void this.db.syncSitemapToSupabase(
+        this.discoveredEntries,
+        this.subSitemapsCount,
+        this.lastDiscoveredAt,
+      );
+    }
+
+    return this.getStatusSnapshot().sitemapSummary;
+  }
+
+  logSystemNotice(message: string): void {
+    this.addLog(message);
   }
 
   private getWebhookUrl(): string | null {
@@ -300,7 +406,12 @@ export class RobotOrchestrator {
     }
   }
 
-  getStatusSnapshot(): RobotStatusSnapshot {
+  private recomputePendingUpdateCount(): number {
+    if (this.discoveredEntries.length === 0) {
+      this.cachedPendingUpdateCount = 0;
+      this.cachedPendingCheckedAt = Date.now();
+      return 0;
+    }
     const knownLastmod = this.db.getUrlLastmodMap();
     let pendingUpdateCount = 0;
     for (const entry of this.discoveredEntries) {
@@ -309,14 +420,30 @@ export class RobotOrchestrator {
         pendingUpdateCount += 1;
       }
     }
+    this.cachedPendingUpdateCount = pendingUpdateCount;
+    this.cachedPendingCheckedAt = Date.now();
+    return pendingUpdateCount;
+  }
+
+  getStatusSnapshot(): RobotStatusSnapshot {
+    const nowMs = Date.now();
+    const pendingUpdateCount =
+      this.discoveredEntries.length === 0
+        ? 0
+        : nowMs - this.cachedPendingCheckedAt > 5000
+          ? this.recomputePendingUpdateCount()
+          : this.cachedPendingUpdateCount;
     const autoCfg = this.db.getAutopilotConfig();
     const unreadNotificationsCount = this.db
       .listNotifications(50)
       .filter((n) => !n.read).length;
 
+    const timingSnap = this.progressTracker.getSnapshot();
+
     return {
       activeRobot: this.activeRobot,
       status: this.status,
+      hydrating: this.hydrating,
       current: this.current,
       total: this.total,
       skipped: this.skipped,
@@ -326,6 +453,14 @@ export class RobotOrchestrator {
       workersActive: this.workersActive,
       workersConfigured: autoCfg.concurrency,
       currentUrl: this.currentUrl,
+      timing: {
+        elapsedMs: timingSnap.elapsedMs,
+        ratePerSec: timingSnap.ratePerSec,
+        etaSeconds: timingSnap.etaSeconds,
+        unitLabel: timingSnap.unitLabel,
+      },
+      hydrationProgress: this.db.getHydrationProgress(),
+      supabaseSyncProgress: this.db.getSupabaseSyncProgress(),
       sitemapSummary: {
         subSitemapsCount: this.subSitemapsCount,
         totalDiscovered: this.discoveredEntries.length,
@@ -418,6 +553,7 @@ export class RobotOrchestrator {
     this.current = 0;
     this.total = 0;
     this.errors = 0;
+    this.progressTracker.start(1, 'sitemaps');
     const candidateSitemaps = [
       `${baseUrl}/sitemap_index.xml`,
       `${baseUrl}/sitemap.xml`,
@@ -492,6 +628,7 @@ export class RobotOrchestrator {
 
       this.subSitemapsCount = subSitemaps.length > 0 ? subSitemaps.length : 1;
       this.total = subSitemaps.length > 0 ? subSitemaps.length : 1;
+      this.progressTracker.setTotal(this.total);
 
       for (const entry of directEntries) {
         if (!seenUrls.has(entry.url)) {
@@ -502,6 +639,7 @@ export class RobotOrchestrator {
 
       if (directEntries.length > 0) {
         this.current = 1;
+        this.progressTracker.update(1, this.total);
         this.addLog(`  ↳ Sitemap direct : ${directEntries.length} fiche(s) trouvée(s)`);
       }
 
@@ -537,6 +675,7 @@ export class RobotOrchestrator {
             const res = batchResults[j];
             this.current = i + j + 1;
             this.currentUrl = res.smUrl;
+            this.progressTracker.update(this.current, this.total);
             if (!res.parsed) {
               this.errors += 1;
               this.addLog(`  ↳ Erreur ${res.errMsg} sur ${res.smUrl}`);
@@ -593,16 +732,31 @@ export class RobotOrchestrator {
         a.url.localeCompare(b.url, 'fr', { numeric: true }),
       );
       this.lastDiscoveredAt = new Date().toISOString();
+      this.db.saveDiscoveredSitemap(this.discoveredEntries, this.subSitemapsCount, this.lastDiscoveredAt);
+      this.recomputePendingUpdateCount();
       this.status = 'completed';
       this.activeRobot = 'idle';
       this.workersActive = 0;
       this.currentUrl = '';
-      this.addLog(`Découverte terminée : ${allEntries.length} fiches (films/séries/animés) recensées.`);
+      this.progressTracker.finish();
+      this.addLog(`Découverte terminée : ${allEntries.length} fiches (films/séries/animés) recensées et sauvegardées.`);
+      if (this.db.isSupabaseConfigured()) {
+        void this.db.syncSitemapToSupabase(
+          this.discoveredEntries,
+          this.subSitemapsCount,
+          this.lastDiscoveredAt,
+        ).then((syncRes) => {
+          if (syncRes.synced) {
+            this.addLog(`  ↳ Cache Sitemap sauvegardé dans Supabase (${syncRes.count} URLs).`);
+          }
+        });
+      }
       return this.getStatusSnapshot().sitemapSummary;
     } catch (err) {
       this.status = 'error';
       this.activeRobot = 'idle';
       this.workersActive = 0;
+      this.progressTracker.finish();
       this.addLog(`Erreur Robot Sitemap : ${err instanceof Error ? err.message : 'Échec inconnu'}`);
       throw err;
     }
@@ -1315,6 +1469,10 @@ export class RobotOrchestrator {
         '--disable-blink-features=AutomationControlled',
         '--no-sandbox',
         '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--mute-audio',
       ],
     });
 
@@ -1428,6 +1586,11 @@ export class RobotOrchestrator {
   }
 
   startBatchScrape(options: BatchScrapeOptions): void {
+    if (this.hydrating) {
+      throw new Error(
+        'Restauration initiale depuis Supabase en cours : patientez quelques secondes afin de préserver votre avancement.',
+      );
+    }
     if (this.status === 'running' || this.status === 'paused') {
       throw new Error('Un robot est déjà actif.');
     }
@@ -1493,6 +1656,7 @@ export class RobotOrchestrator {
     this.current = this.skipped;
 
     if (pendingEntries.length === 0) {
+      this.progressTracker.start(0, 'fiches');
       this.status = 'completed';
       this.workersActive = 0;
       this.activeRobot = 'idle';
@@ -1500,6 +1664,7 @@ export class RobotOrchestrator {
       return { preflightOk: true };
     }
 
+    this.progressTracker.start(pendingEntries.length, 'fiches');
     this.addLog(
       `Robot Extracteur + Renfort x${workerCount} démarré (${
         usePlaywright ? 'Playwright Hybride' : 'HTTP/API Rapide'
@@ -1508,6 +1673,7 @@ export class RobotOrchestrator {
 
     let preflightOk = true;
     let cursor = 0;
+    let completedInRun = 0;
     let consecutiveBlocks = 0;
 
     const persistExtracted = async (
@@ -1671,6 +1837,8 @@ export class RobotOrchestrator {
               ? ' · Supabase OK'
               : ` · Supabase erreur (${syncRes.error || 'inconnue'})`
             : '';
+          completedInRun += 1;
+          this.progressTracker.update(completedInRun, pendingEntries.length);
           this.addLog(`[${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`);
         } catch (err) {
           this.errors += 1;
@@ -1702,8 +1870,12 @@ export class RobotOrchestrator {
         }
       }
 
-      // 2. Exécution parallèle avec Robot Renfort (chunks de 200 fiches en Playwright pour recycler Chromium sans fuite RAM)
-      const chunkSize = usePlaywright ? 200 : pendingEntries.length;
+      // 2. Exécution parallèle avec Robot Renfort (chunks réduits en Playwright pour recycler Chromium sans pic RAM)
+      const chunkSize = usePlaywright
+        ? process.env.RENDER
+          ? 50
+          : 200
+        : pendingEntries.length;
       while (cursor < pendingEntries.length && !this.stopRequested) {
         const chunkEnd = Math.min(pendingEntries.length, cursor + chunkSize);
         const remainingInChunk = chunkEnd - cursor;
@@ -1760,11 +1932,15 @@ export class RobotOrchestrator {
                     : ` · Supabase erreur (${syncRes.error || 'inconnue'})`
                   : '';
 
+                completedInRun += 1;
+                this.progressTracker.update(completedInRun, pendingEntries.length);
                 this.addLog(
                   `[Ouvrier ${workerId} · ${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`,
                 );
               } catch (err) {
                 this.errors += 1;
+                completedInRun += 1;
+                this.progressTracker.update(completedInRun, pendingEntries.length);
                 const errMsg = err instanceof Error ? err.message : 'Échec';
                 this.addLog(
                   `Erreur [Ouvrier ${workerId} · ${this.current}/${this.total}] ${entry.url} : ${errMsg}`,
@@ -1839,6 +2015,7 @@ export class RobotOrchestrator {
       });
       return { preflightOk: false };
     } finally {
+      this.progressTracker.finish();
       this.activeRobot = 'idle';
       this.workersActive = 0;
       this.currentUrl = '';
@@ -1846,19 +2023,15 @@ export class RobotOrchestrator {
   }
 
   // -------------------------------------------------------------------------
-  // ROBOT 3 : VÉRIFICATEUR DE LIENS MORTS
+  // ROBOT 3 : VÉRIFICATEUR DE LIENS MORTS (PAGINÉ PAR LOTS POUR FAIBLE RAM)
   // -------------------------------------------------------------------------
   startHealthCheck(onlyActive = false): void {
     if (this.status === 'running' || this.status === 'paused') {
       throw new Error('Un robot est déjà actif.');
     }
 
-    const allLecteurs = this.db.getAllLecteurs();
-    const targets = onlyActive
-      ? allLecteurs.filter((l) => l.statut === 'actif')
-      : allLecteurs;
-
-    if (targets.length === 0) {
+    const totalTargets = this.db.countLecteurs(onlyActive);
+    if (totalTargets === 0) {
       throw new Error('Aucun lecteur enregistré à vérifier.');
     }
 
@@ -1867,7 +2040,7 @@ export class RobotOrchestrator {
     this.pauseRequested = false;
     this.stopRequested = false;
     this.current = 0;
-    this.total = targets.length;
+    this.total = totalTargets;
     this.skipped = 0;
     this.errors = 0;
     this.playersSaved = 0;
@@ -1875,59 +2048,78 @@ export class RobotOrchestrator {
     this.workersActive = 4;
     this.currentUrl = '';
 
-    void this.runHealthCheckLoop(targets);
+    void this.runHealthCheckLoop(onlyActive, totalTargets);
   }
 
-  private async runHealthCheckLoop(
-    targets: Array<{ id: number; url_iframe: string; url_source: string; nom_serveur: string }>,
-  ): Promise<void> {
+  private async runHealthCheckLoop(onlyActive: boolean, totalTargets: number): Promise<void> {
     const CHECK_BATCH = 4;
-    this.workersActive = Math.min(CHECK_BATCH, targets.length);
+    const DB_PAGE_SIZE = 500;
+    this.workersActive = Math.min(CHECK_BATCH, totalTargets);
+    this.progressTracker.start(totalTargets, 'liens');
     this.addLog(
-      `Robot Vérificateur démarré sur ${targets.length} lecteur(s) (parallèle x${this.workersActive}).`,
+      `Robot Vérificateur démarré sur ${totalTargets} lecteur(s) (parallèle x${this.workersActive}).`,
     );
 
     try {
-      for (let i = 0; i < targets.length; i += CHECK_BATCH) {
-        if (this.stopRequested) {
-          this.status = 'stopped';
-          this.addLog('Arrêt du Robot Vérificateur.');
+      let lastId = 0;
+      let processed = 0;
+
+      while (!this.stopRequested) {
+        const pageRows = this.db.getLecteursBatch(onlyActive, lastId, DB_PAGE_SIZE);
+        if (pageRows.length === 0) {
           break;
         }
+        lastId = pageRows[pageRows.length - 1].id;
 
-        const chunk = targets.slice(i, i + CHECK_BATCH);
-        this.currentUrl = chunk[0]?.url_iframe || '';
+        for (let i = 0; i < pageRows.length; i += CHECK_BATCH) {
+          if (this.stopRequested) {
+            this.status = 'stopped';
+            this.addLog('Arrêt du Robot Vérificateur.');
+            break;
+          }
 
-        await Promise.all(
-          chunk.map(async (target, offset) => {
-            this.current = Math.max(this.current, i + offset + 1);
+          const chunk = pageRows.slice(i, i + CHECK_BATCH);
+          this.currentUrl = chunk[0]?.url_iframe || '';
 
-            if (target.url_iframe.includes('.example.test')) {
-              this.playersSaved += 1;
-              this.addLog(`[${i + offset + 1}/${this.total}] Démo conservée : ${target.nom_serveur}`);
-              return;
-            }
+          await Promise.all(
+            chunk.map(async (target, offset) => {
+              const globalIdx = processed + i + offset + 1;
+              this.current = Math.max(this.current, globalIdx);
 
-            const result = await this.checkDeadLink(target.url_iframe, target.url_source);
-            this.db.updateLecteurStatus(target.id, result.statut);
-            await this.db.syncLecteurStatusToSupabase(
-              target.url_source,
-              target.url_iframe,
-              result.statut,
-            );
-            this.playersSaved += 1;
-            if (result.statut === 'mort') {
-              this.deadDetected += 1;
-              this.addLog(
-                `[MORT] ${target.nom_serveur} (${result.detail}) -> ${target.url_iframe}`,
+              if (target.url_iframe.includes('.example.test')) {
+                this.playersSaved += 1;
+                this.progressTracker.update(this.playersSaved, totalTargets);
+                this.addLog(`[${globalIdx}/${this.total}] Démo conservée : ${target.nom_serveur}`);
+                return;
+              }
+
+              const result = await this.checkDeadLink(target.url_iframe, target.url_source);
+              this.db.updateLecteurStatus(target.id, result.statut);
+              await this.db.syncLecteurStatusToSupabase(
+                target.url_source,
+                target.url_iframe,
+                result.statut,
               );
-            } else if ((i + offset) % 10 === 0 || i + offset < 8) {
-              this.addLog(`[ACTIF] ${target.nom_serveur} (${result.detail})`);
-            }
-          }),
-        );
+              this.playersSaved += 1;
+              this.progressTracker.update(this.playersSaved, totalTargets);
+              if (result.statut === 'mort') {
+                this.deadDetected += 1;
+                this.addLog(
+                  `[MORT] ${target.nom_serveur} (${result.detail}) -> ${target.url_iframe}`,
+                );
+              } else if ((globalIdx - 1) % 25 === 0 || globalIdx <= 8) {
+                this.addLog(`[ACTIF] ${target.nom_serveur} (${result.detail})`);
+              }
+            }),
+          );
 
-        await sleep(150);
+          await sleep(150);
+        }
+
+        processed += pageRows.length;
+        if (pageRows.length < DB_PAGE_SIZE) {
+          break;
+        }
       }
 
       if (!this.stopRequested) {
@@ -1942,6 +2134,7 @@ export class RobotOrchestrator {
         `Erreur Robot Vérificateur : ${err instanceof Error ? err.message : 'Inconnue'}`,
       );
     } finally {
+      this.progressTracker.finish();
       this.activeRobot = 'idle';
       this.workersActive = 0;
       this.currentUrl = '';
@@ -1952,6 +2145,7 @@ export class RobotOrchestrator {
     if (this.status === 'running') {
       this.pauseRequested = true;
       this.status = 'paused';
+      this.progressTracker.pause();
       this.addLog('Mise en pause demandée.');
     }
   }
@@ -1960,6 +2154,7 @@ export class RobotOrchestrator {
     if (this.status === 'paused') {
       this.pauseRequested = false;
       this.status = 'running';
+      this.progressTracker.resume();
       this.addLog('Reprise demandée.');
     }
   }
@@ -1968,6 +2163,7 @@ export class RobotOrchestrator {
     if (this.status === 'running' || this.status === 'paused') {
       this.stopRequested = true;
       this.pauseRequested = false;
+      this.progressTracker.resume();
       this.addLog('Arrêt immédiat demandé.');
     }
   }
@@ -2025,6 +2221,11 @@ export class RobotOrchestrator {
   }
 
   triggerAutonomousCycleNow(): void {
+    if (this.hydrating) {
+      throw new Error(
+        'Restauration initiale depuis Supabase en cours : patientez quelques secondes avant de lancer le cycle.',
+      );
+    }
     if (this.autopilotRunning || this.status === 'running' || this.status === 'paused') {
       throw new Error('Un cycle ou un robot est déjà en cours d’exécution.');
     }
@@ -2032,7 +2233,7 @@ export class RobotOrchestrator {
   }
 
   async runAutonomousCycle(trigger: 'startup' | 'schedule' | 'manual'): Promise<void> {
-    if (this.autopilotRunning || this.status === 'running' || this.status === 'paused') {
+    if (this.hydrating || this.autopilotRunning || this.status === 'running' || this.status === 'paused') {
       return;
     }
 
@@ -2075,30 +2276,45 @@ export class RobotOrchestrator {
         return;
       }
 
-      // Étape 1 : Sitemap XML
-      try {
-        await this.discoverSitemap();
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : 'Erreur Sitemap';
-        const diag = diagnosePreflightFailure({ errorMessage: errMsg, url: `${baseUrl}/sitemap_index.xml` });
-        this.preflightResult = {
-          ok: false,
-          url: `${baseUrl}/sitemap_index.xml`,
-          playersCount: 0,
-          title: diag.title,
-          message: diag.message,
-          actionHint: diag.actionHint,
-          testedAt: new Date().toISOString(),
-        };
-        await this.notifyUser({
-          level: 'error',
-          stage: 'sitemap',
-          title: diag.title,
-          message: diag.message,
-          actionHint: diag.actionHint,
-          testedUrl: `${baseUrl}/sitemap_index.xml`,
-        });
-        return;
+      // Étape 1 : Sitemap XML (sur startup, réutiliser le cache restauré s'il est présent et récent)
+      const cacheAgeMs = this.lastDiscoveredAt
+        ? Date.now() - new Date(this.lastDiscoveredAt).getTime()
+        : Number.POSITIVE_INFINITY;
+      const canReuseStartupCache =
+        trigger === 'startup' &&
+        this.discoveredEntries.length > 0 &&
+        Number.isFinite(cacheAgeMs) &&
+        cacheAgeMs < 24 * 60 * 60 * 1000;
+
+      if (canReuseStartupCache) {
+        this.addLog(
+          `Cache Sitemap conservé au démarrage (${this.discoveredEntries.length} fiches) — reprise directe sans re-scanner les sitemaps XML.`,
+        );
+      } else {
+        try {
+          await this.discoverSitemap();
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : 'Erreur Sitemap';
+          const diag = diagnosePreflightFailure({ errorMessage: errMsg, url: `${baseUrl}/sitemap_index.xml` });
+          this.preflightResult = {
+            ok: false,
+            url: `${baseUrl}/sitemap_index.xml`,
+            playersCount: 0,
+            title: diag.title,
+            message: diag.message,
+            actionHint: diag.actionHint,
+            testedAt: new Date().toISOString(),
+          };
+          await this.notifyUser({
+            level: 'error',
+            stage: 'sitemap',
+            title: diag.title,
+            message: diag.message,
+            actionHint: diag.actionHint,
+            testedUrl: `${baseUrl}/sitemap_index.xml`,
+          });
+          return;
+        }
       }
 
       const knownLastmod = this.db.getUrlLastmodMap();
@@ -2142,17 +2358,15 @@ export class RobotOrchestrator {
 
       // Étape 3 : Contrôle santé automatique sur les liens actifs réels
       if (cfg.run_health_check && !this.stopRequested) {
-        const activeTargets = this.db
-          .getAllLecteurs()
-          .filter((l) => l.statut === 'actif' && !l.url_iframe.includes('.example.test'));
-        if (activeTargets.length > 0) {
+        const activeCount = this.db.countLecteurs(true);
+        if (activeCount > 0) {
           this.activeRobot = 'health_check';
           this.status = 'running';
           this.current = 0;
-          this.total = activeTargets.length;
+          this.total = activeCount;
           this.playersSaved = 0;
           this.deadDetected = 0;
-          await this.runHealthCheckLoop(activeTargets);
+          await this.runHealthCheckLoop(true, activeCount);
         }
       }
     } finally {

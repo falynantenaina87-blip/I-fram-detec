@@ -10,27 +10,68 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
-
   const storage = new MovieStorage();
-  if (storage.isSupabaseConfigured()) {
-    const hydration = await storage.hydrateFromSupabase();
-    if (hydration.hydrated) {
-      console.log(
-        `Supabase hydrated: ${hydration.films} films, ${hydration.lecteurs} lecteurs.`,
-      );
-    } else if (hydration.error) {
-      console.warn(`Supabase hydration warning: ${hydration.error}`);
-    }
-  }
   const orchestrator = new RobotOrchestrator(storage);
-  orchestrator.startAutopilotTimer();
+  let hydratingFromSupabase = storage.isSupabaseConfigured();
+  if (hydratingFromSupabase) {
+    orchestrator.setHydrating(true);
+  }
+
+  // Route dédiée à l'import d'un gros fichier Sitemap JSON (~10-20 Mo pour 100 000 URLs)
+  app.post(
+    '/api/robots/sitemap/import',
+    express.json({ limit: '25mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const body = req.body as unknown;
+        let entries: Array<{ url: string; lastmod?: string | null }> = [];
+        let subSitemapsCount: number | undefined;
+        let lastDiscoveredAt: string | null | undefined;
+
+        if (Array.isArray(body)) {
+          entries = body as Array<{ url: string; lastmod?: string | null }>;
+        } else if (body && typeof body === 'object') {
+          const obj = body as Record<string, unknown>;
+          if (Array.isArray(obj.entries)) {
+            entries = obj.entries as Array<{ url: string; lastmod?: string | null }>;
+          }
+          if (typeof obj.subSitemapsCount === 'number') {
+            subSitemapsCount = obj.subSitemapsCount;
+          }
+          if (typeof obj.lastDiscoveredAt === 'string' || obj.lastDiscoveredAt === null) {
+            lastDiscoveredAt = obj.lastDiscoveredAt;
+          }
+        }
+
+        const summary = await orchestrator.importSitemapEntries({
+          entries: entries.map((e) => ({
+            url: typeof e?.url === 'string' ? e.url : '',
+            lastmod: typeof e?.lastmod === 'string' ? e.lastmod : null,
+          })),
+          subSitemapsCount,
+          lastDiscoveredAt,
+        });
+        res.json({ ok: true, summary, status: orchestrator.getStatusSnapshot() });
+      } catch (err) {
+        res.status(400).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Impossible d’importer le fichier Sitemap',
+        });
+      }
+    },
+  );
+
+  app.use(express.json({ limit: '1mb' }));
 
   // -------------------------------------------------------------------------
   // API ROUTES
   // -------------------------------------------------------------------------
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, timestamp: new Date().toISOString() });
+    res.json({
+      ok: true,
+      hydrating: hydratingFromSupabase,
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.get('/api/config/status', (_req: Request, res: Response) => {
@@ -59,10 +100,49 @@ async function startServer(): Promise<void> {
     const langue = typeof req.query.langue === 'string' ? req.query.langue : 'Toutes';
     const statut = typeof req.query.statut === 'string' ? req.query.statut : 'Tous';
     const mediaType = typeof req.query.type === 'string' ? req.query.type : 'Tous';
+    const mode = req.query.mode === 'links' ? 'links' : 'films';
+    const page = Number(req.query.page || 1);
+    const pageSize = Number(req.query.pageSize || 100);
 
-    const films = storage.queryCatalog({ search, langue, statut, mediaType });
+    if (mode === 'links') {
+      const result = storage.queryLinksPaginated({
+        search,
+        langue,
+        statut,
+        mediaType,
+        page,
+        pageSize,
+      });
+      res.json({
+        films: [],
+        links: result.links,
+        totalFilms: result.totalFilms,
+        totalLecteurs: result.totalLecteurs,
+        page: result.page,
+        pageSize: result.pageSize,
+        totalPages: result.totalPages,
+        stats: storage.getStats(),
+        languages: storage.getDistinctLanguages(),
+      });
+      return;
+    }
+
+    const result = storage.queryCatalogPaginated({
+      search,
+      langue,
+      statut,
+      mediaType,
+      page,
+      pageSize,
+    });
     res.json({
-      films,
+      films: result.films,
+      links: [],
+      totalFilms: result.totalFilms,
+      totalLecteurs: result.totalLecteurs,
+      page: result.page,
+      pageSize: result.pageSize,
+      totalPages: result.totalPages,
       stats: storage.getStats(),
       languages: storage.getDistinctLanguages(),
     });
@@ -75,12 +155,21 @@ async function startServer(): Promise<void> {
     const statut = typeof req.query.statut === 'string' ? req.query.statut : 'Tous';
     const mediaType = typeof req.query.type === 'string' ? req.query.type : 'Tous';
 
-    const rows = storage.queryJoinedRows({ search, langue, statut, mediaType });
-
     if (format === 'json') {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="catalogue_lecteurs.json"');
-      res.send(JSON.stringify(rows, null, 2));
+      res.write('[\n');
+      let first = true;
+      for (const chunk of storage.iterateJoinedRowChunks(
+        { search, langue, statut, mediaType },
+        500,
+      )) {
+        for (const row of chunk) {
+          res.write(`${first ? '' : ',\n'}${JSON.stringify(row)}`);
+          first = false;
+        }
+      }
+      res.end('\n]');
       return;
     }
 
@@ -110,14 +199,22 @@ async function startServer(): Promise<void> {
       const str = val == null ? '' : String(val);
       return `"${str.replace(/"/g, '""')}"`;
     };
-    const csvLines = [
-      headers.join(','),
-      ...rows.map((row) => headers.map((h) => escapeCsv(row[h])).join(',')),
-    ];
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="catalogue_lecteurs.csv"');
-    res.send(csvLines.join('\n'));
+    res.write(`${headers.join(',')}\n`);
+    for (const chunk of storage.iterateJoinedRowChunks(
+      { search, langue, statut, mediaType },
+      500,
+    )) {
+      const csvBlock = chunk
+        .map((row) => headers.map((h) => escapeCsv(row[h])).join(','))
+        .join('\n');
+      if (csvBlock) {
+        res.write(`${csvBlock}\n`);
+      }
+    }
+    res.end();
   });
 
   app.post('/api/catalog/seed-demo', (_req: Request, res: Response) => {
@@ -133,6 +230,21 @@ async function startServer(): Promise<void> {
   // Robots Status & Control
   app.get('/api/robots/status', (_req: Request, res: Response) => {
     res.json(orchestrator.getStatusSnapshot());
+  });
+
+  app.get('/api/robots/sitemap/export', (_req: Request, res: Response) => {
+    const payload = orchestrator.getDiscoveredSitemapPayload();
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="sitemap_cache.json"');
+    res.write(
+      `{"subSitemapsCount":${JSON.stringify(payload.subSitemapsCount)},"lastDiscoveredAt":${JSON.stringify(
+        payload.lastDiscoveredAt,
+      )},"entries":[`,
+    );
+    for (let i = 0; i < payload.entries.length; i += 1) {
+      res.write(`${i === 0 ? '' : ','}${JSON.stringify(payload.entries[i])}`);
+    }
+    res.end(']}');
   });
 
   app.post('/api/robots/sitemap/discover', async (_req: Request, res: Response) => {
@@ -290,9 +402,37 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`MediaIndex server running on http://0.0.0.0:${PORT}`);
   });
+  httpServer.keepAliveTimeout = 120_000;
+  httpServer.headersTimeout = 125_000;
+
+  if (storage.isSupabaseConfigured()) {
+    orchestrator.logSystemNotice('Synchronisation initiale depuis Supabase en arrière-plan...');
+    void storage
+      .hydrateFromSupabase()
+      .then((hydration) => {
+        if (hydration.hydrated) {
+          const msg = `Supabase hydraté en streaming : ${hydration.films} fiches, ${hydration.lecteurs} lecteurs.`;
+          console.log(msg);
+          orchestrator.logSystemNotice(msg);
+        } else if (hydration.error) {
+          const msg = `Avertissement hydratation Supabase : ${hydration.error}`;
+          console.warn(msg);
+          orchestrator.logSystemNotice(msg);
+        }
+      })
+      .finally(() => {
+        orchestrator.reloadSitemapFromStorage();
+        orchestrator.setHydrating(false);
+        hydratingFromSupabase = false;
+        orchestrator.startAutopilotTimer();
+      });
+  } else {
+    orchestrator.setHydrating(false);
+    orchestrator.startAutopilotTimer();
+  }
 }
 
 void startServer();

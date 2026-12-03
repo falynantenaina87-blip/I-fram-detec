@@ -6,6 +6,7 @@ import { DeployConfigView } from './components/DeployConfigView';
 import { SupabaseStatusDialog } from './components/SupabaseStatusWindow';
 import type {
   AppTab,
+  CatalogLinkRow,
   CatalogStats,
   FilmWithLecteurs,
   RobotNotificationItem,
@@ -38,6 +39,7 @@ const INITIAL_CONFIG: RuntimeConfigStatus = {
 const INITIAL_ROBOT_STATUS: RobotStatusSnapshot = {
   activeRobot: 'idle',
   status: 'idle',
+  hydrating: false,
   current: 0,
   total: 0,
   skipped: 0,
@@ -47,6 +49,12 @@ const INITIAL_ROBOT_STATUS: RobotStatusSnapshot = {
   workersActive: 0,
   workersConfigured: 3,
   currentUrl: '',
+  timing: {
+    elapsedMs: 0,
+    ratePerSec: null,
+    etaSeconds: null,
+    unitLabel: 'éléments',
+  },
   sitemapSummary: {
     subSitemapsCount: 0,
     totalDiscovered: 0,
@@ -78,6 +86,12 @@ export default function App() {
   const [notifications, setNotifications] = useState<RobotNotificationItem[]>([]);
 
   const [films, setFilms] = useState<FilmWithLecteurs[]>([]);
+  const [links, setLinks] = useState<CatalogLinkRow[]>([]);
+  const [catalogTotalFilms, setCatalogTotalFilms] = useState(0);
+  const [catalogTotalLecteurs, setCatalogTotalLecteurs] = useState(0);
+  const [catalogPage, setCatalogPage] = useState(1);
+  const [catalogTotalPages, setCatalogTotalPages] = useState(1);
+  const [catalogViewMode, setCatalogViewMode] = useState<'films' | 'links'>('films');
   const [languages, setLanguages] = useState<string[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
 
@@ -219,31 +233,51 @@ export default function App() {
   const fetchCatalog = useCallback(async () => {
     setCatalogLoading(true);
     try {
-      const params = new URLSearchParams({ search, langue, statut, type: mediaType });
+      const params = new URLSearchParams({
+        search,
+        langue,
+        statut,
+        type: mediaType,
+        mode: catalogViewMode,
+        page: String(catalogPage),
+        pageSize: '100',
+      });
       const res = await fetch(`/api/catalog?${params.toString()}`);
       if (res.ok) {
         const data = (await res.json()) as {
           films: FilmWithLecteurs[];
+          links: CatalogLinkRow[];
+          totalFilms: number;
+          totalLecteurs: number;
+          page: number;
+          totalPages: number;
           stats: CatalogStats;
           languages: string[];
         };
-        setFilms(data.films);
+        setFilms(data.films || []);
+        setLinks(data.links || []);
+        setCatalogTotalFilms(Number(data.totalFilms) || 0);
+        setCatalogTotalLecteurs(Number(data.totalLecteurs) || 0);
+        setCatalogTotalPages(Math.max(1, Number(data.totalPages) || 1));
         setStats(data.stats);
         setLanguages(data.languages);
       }
     } finally {
       setCatalogLoading(false);
     }
-  }, [search, langue, statut, mediaType]);
+  }, [search, langue, statut, mediaType, catalogViewMode, catalogPage]);
 
   useEffect(() => {
     void fetchConfigAndRobotStatus();
     void checkSupabaseStatus();
-  }, [fetchConfigAndRobotStatus, checkSupabaseStatus]);
+    void fetchStatsOnly();
+  }, [fetchConfigAndRobotStatus, checkSupabaseStatus, fetchStatsOnly]);
 
   useEffect(() => {
-    void fetchCatalog();
-  }, [fetchCatalog]);
+    if (activeTab === 'catalog') {
+      void fetchCatalog();
+    }
+  }, [activeTab, fetchCatalog]);
 
   // Polling temps réel léger pendant exécution (évite de re-télécharger tout le catalogue chaque seconde)
   const prevRunningRef = useRef(false);
@@ -251,11 +285,16 @@ export default function App() {
     const active =
       robotStatus.status === 'running' ||
       robotStatus.status === 'paused' ||
-      robotStatus.autopilot.runningCycle;
+      robotStatus.autopilot.runningCycle ||
+      Boolean(robotStatus.hydrating) ||
+      supabaseSyncing;
     if (!active) {
       if (prevRunningRef.current) {
         prevRunningRef.current = false;
-        void fetchCatalog();
+        void fetchStatsOnly();
+        if (activeTab === 'catalog') {
+          void fetchCatalog();
+        }
       }
       return;
     }
@@ -267,11 +306,13 @@ export default function App() {
       } else {
         void fetchStatsOnly();
       }
-    }, 1200);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [
     robotStatus.status,
     robotStatus.autopilot.runningCycle,
+    robotStatus.hydrating,
+    supabaseSyncing,
     activeTab,
     fetchConfigAndRobotStatus,
     fetchStatsOnly,
@@ -299,7 +340,10 @@ export default function App() {
       return null;
     }
     await fetchConfigAndRobotStatus();
-    await fetchCatalog();
+    await fetchStatsOnly();
+    if (activeTab === 'catalog') {
+      await fetchCatalog();
+    }
     return data;
   };
 
@@ -307,6 +351,43 @@ export default function App() {
     const res = await postAction('/api/robots/sitemap/discover');
     if (res) {
       setBanner({ kind: 'info', message: 'Analyse du Sitemap XML terminée.' });
+    }
+  };
+
+  const handleImportSitemapFile = async (file: File) => {
+    setBanner(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await fetch('/api/robots/sitemap/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        summary?: { totalDiscovered: number; pendingUpdateCount: number };
+      };
+      if (!res.ok || data.ok === false) {
+        setBanner({
+          kind: 'error',
+          message: data.error || 'Fichier Sitemap JSON invalide.',
+        });
+        return;
+      }
+      await fetchConfigAndRobotStatus();
+      setBanner({
+        kind: 'info',
+        message: data.summary
+          ? `Sitemap restauré : ${data.summary.totalDiscovered} fiche(s) chargée(s), ${data.summary.pendingUpdateCount} restante(s) à extraire.`
+          : 'Sitemap restauré avec succès.',
+      });
+    } catch {
+      setBanner({
+        kind: 'error',
+        message: 'Impossible de lire ce fichier JSON de sitemap.',
+      });
     }
   };
 
@@ -421,7 +502,10 @@ export default function App() {
       });
       return null;
     }
-    await fetchCatalog();
+    await fetchStatsOnly();
+    if (activeTab === 'catalog') {
+      await fetchCatalog();
+    }
     await fetchConfigAndRobotStatus();
     setBanner({
       kind: 'info',
@@ -439,7 +523,10 @@ export default function App() {
     setBanner(null);
     const res = await fetch('/api/catalog/clear', { method: 'DELETE' });
     if (res.ok) {
-      await fetchCatalog();
+      await fetchStatsOnly();
+      if (activeTab === 'catalog') {
+        await fetchCatalog();
+      }
       setBanner({ kind: 'info', message: 'Base locale vidée.' });
     }
   };
@@ -528,6 +615,7 @@ export default function App() {
               setDelayMaxSec(Math.max(minVal, maxVal));
             }}
             onDiscoverSitemap={handleDiscoverSitemap}
+            onImportSitemap={handleImportSitemapFile}
             onStartBatch={handleStartBatch}
             onPauseBatch={handlePauseBatch}
             onResumeBatch={handleResumeBatch}
@@ -544,16 +632,39 @@ export default function App() {
         {activeTab === 'catalog' && (
           <CatalogExplorer
             films={films}
+            links={links}
+            totalFilms={catalogTotalFilms}
+            totalLecteurs={catalogTotalLecteurs}
+            page={catalogPage}
+            totalPages={catalogTotalPages}
+            viewMode={catalogViewMode}
             languages={languages}
             loading={catalogLoading}
             search={search}
             mediaType={mediaType}
             langue={langue}
             statut={statut}
-            onSearchChange={setSearch}
-            onMediaTypeChange={setMediaType}
-            onLangueChange={setLangue}
-            onStatutChange={setStatut}
+            onSearchChange={(val) => {
+              setSearch(val);
+              setCatalogPage(1);
+            }}
+            onMediaTypeChange={(val) => {
+              setMediaType(val);
+              setCatalogPage(1);
+            }}
+            onLangueChange={(val) => {
+              setLangue(val);
+              setCatalogPage(1);
+            }}
+            onStatutChange={(val) => {
+              setStatut(val);
+              setCatalogPage(1);
+            }}
+            onPageChange={setCatalogPage}
+            onViewModeChange={(mode) => {
+              setCatalogViewMode(mode);
+              setCatalogPage(1);
+            }}
             onSeedDemo={handleSeedDemo}
             onClearAll={handleClearAll}
           />
@@ -562,6 +673,7 @@ export default function App() {
         {activeTab === 'deploy' && (
           <DeployConfigView
             config={config}
+            syncProgress={robotStatus.supabaseSyncProgress}
             onTestSupabase={checkSupabaseStatus}
             onSyncSupabase={syncSupabaseNow}
           />
@@ -573,6 +685,7 @@ export default function App() {
         status={supabaseStatus}
         checking={supabaseChecking}
         syncing={supabaseSyncing}
+        syncProgress={robotStatus.supabaseSyncProgress}
         syncFeedback={supabaseSyncFeedback}
         onClose={() => setSupabaseModalOpen(false)}
         onRefresh={async () => {

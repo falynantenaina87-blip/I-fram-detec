@@ -62,6 +62,11 @@ export interface FilmWithLecteurs {
   lecteurs: LecteurItem[];
 }
 
+export interface CatalogLinkRow {
+  film: Omit<FilmWithLecteurs, 'lecteurs'>;
+  lecteur: LecteurItem;
+}
+
 export interface PreflightTestSnapshot {
   ok: boolean;
   titre?: string;
@@ -100,9 +105,27 @@ export interface RobotNotificationItem {
   created_at: string;
 }
 
+export interface ProgressTimingSnapshot {
+  elapsedMs: number;
+  ratePerSec: number | null;
+  etaSeconds: number | null;
+  unitLabel: string;
+}
+
+export interface BackgroundSyncSnapshot {
+  active: boolean;
+  phase: 'films' | 'lecteurs' | 'sitemap' | 'sync' | 'idle';
+  current: number;
+  total: number;
+  elapsedMs: number;
+  ratePerSec: number | null;
+  etaSeconds: number | null;
+}
+
 export interface RobotStatusSnapshot {
   activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check';
   status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
+  hydrating?: boolean;
   current: number;
   total: number;
   skipped: number;
@@ -112,6 +135,9 @@ export interface RobotStatusSnapshot {
   workersActive: number;
   workersConfigured: number;
   currentUrl: string;
+  timing?: ProgressTimingSnapshot;
+  hydrationProgress?: BackgroundSyncSnapshot;
+  supabaseSyncProgress?: BackgroundSyncSnapshot;
   sitemapSummary: {
     subSitemapsCount: number;
     totalDiscovered: number;

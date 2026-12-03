@@ -1,8 +1,14 @@
 import { useState } from 'react';
-import type { RuntimeConfigStatus, SupabaseStatusSnapshot } from '../types';
+import { formatDurationFr, formatSpeedFr } from '../utils/progress';
+import type {
+  BackgroundSyncSnapshot,
+  RuntimeConfigStatus,
+  SupabaseStatusSnapshot,
+} from '../types';
 
 interface DeployConfigViewProps {
   config: RuntimeConfigStatus;
+  syncProgress?: BackgroundSyncSnapshot | null;
   onTestSupabase: () => Promise<SupabaseStatusSnapshot>;
   onSyncSupabase: () => Promise<{
     filmsSynced: number;
@@ -51,6 +57,17 @@ CREATE TABLE IF NOT EXISTS public.lecteurs (
 
 ALTER TABLE public.lecteurs ADD COLUMN IF NOT EXISTS fournisseur TEXT NOT NULL DEFAULT 'Iframe';
 
+CREATE TABLE IF NOT EXISTS public.sitemap_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  sub_sitemaps_count INTEGER NOT NULL DEFAULT 0,
+  last_discovered_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS public.sitemap_entries (
+  url TEXT PRIMARY KEY,
+  lastmod TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_films_url_source ON public.films(url_source);
 CREATE INDEX IF NOT EXISTS idx_films_tmdb_id ON public.films(tmdb_id);
 CREATE INDEX IF NOT EXISTS idx_films_media_type ON public.films(media_type);
@@ -61,17 +78,24 @@ CREATE INDEX IF NOT EXISTS idx_lecteurs_statut ON public.lecteurs(statut);
 GRANT USAGE ON SCHEMA public TO service_role;
 GRANT ALL PRIVILEGES ON TABLE public.films TO service_role;
 GRANT ALL PRIVILEGES ON TABLE public.lecteurs TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.sitemap_meta TO service_role;
+GRANT ALL PRIVILEGES ON TABLE public.sitemap_entries TO service_role;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
 NOTIFY pgrst, 'reload schema';`;
 
 export function DeployConfigView({
   config,
+  syncProgress,
   onTestSupabase,
   onSyncSupabase,
 }: DeployConfigViewProps) {
   const [testing, setTesting] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const syncPct =
+    syncProgress && syncProgress.total > 0
+      ? Math.min(100, Math.round((syncProgress.current / syncProgress.total) * 100))
+      : 0;
 
   const rows = [
     {
@@ -177,6 +201,32 @@ export function DeployConfigView({
           </button>
         </div>
       </div>
+
+      {syncing && syncProgress && syncProgress.total > 0 && (
+        <div
+          role="status"
+          className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-950"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums">
+            <span>
+              Synchronisation Supabase : {syncProgress.current}/{syncProgress.total} fiches ({syncPct}%)
+            </span>
+            <span>Vitesse : {formatSpeedFr(syncProgress.ratePerSec, 'fiches')}</span>
+            <span className="font-semibold">
+              Restant :{' '}
+              {syncProgress.etaSeconds !== null
+                ? `~${formatDurationFr(syncProgress.etaSeconds)}`
+                : 'Calcul...'}
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-blue-200">
+            <div
+              className="h-full bg-blue-600 transition-all duration-300"
+              style={{ width: `${syncPct}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {feedback && (
         <div

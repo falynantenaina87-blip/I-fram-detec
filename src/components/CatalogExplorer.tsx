@@ -10,10 +10,16 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import type { FilmWithLecteurs, MediaType } from '../types';
+import type { CatalogLinkRow, FilmWithLecteurs, MediaType } from '../types';
 
 interface CatalogExplorerProps {
   films: FilmWithLecteurs[];
+  links: CatalogLinkRow[];
+  totalFilms: number;
+  totalLecteurs: number;
+  page: number;
+  totalPages: number;
+  viewMode: 'films' | 'links';
   languages: string[];
   loading: boolean;
   search: string;
@@ -24,6 +30,8 @@ interface CatalogExplorerProps {
   onMediaTypeChange: (val: string) => void;
   onLangueChange: (val: string) => void;
   onStatutChange: (val: string) => void;
+  onPageChange: (page: number) => void;
+  onViewModeChange: (mode: 'films' | 'links') => void;
   onSeedDemo: () => Promise<void>;
   onClearAll: () => Promise<void>;
 }
@@ -36,7 +44,7 @@ const MEDIA_TYPE_LABELS: Record<MediaType, string> = {
   anime: 'Animé',
 };
 
-function formatCanonicalMeta(film: FilmWithLecteurs): string {
+function formatCanonicalMeta(film: Omit<FilmWithLecteurs, 'lecteurs'>): string {
   const parts: string[] = [MEDIA_TYPE_LABELS[film.media_type] || 'Film'];
   if (film.code_episode) {
     parts.push(film.code_episode);
@@ -56,6 +64,12 @@ function summarizeLanguages(film: FilmWithLecteurs): string {
 
 export function CatalogExplorer({
   films,
+  links,
+  totalFilms,
+  totalLecteurs,
+  page,
+  totalPages,
+  viewMode,
   languages,
   loading,
   search,
@@ -66,17 +80,17 @@ export function CatalogExplorer({
   onMediaTypeChange,
   onLangueChange,
   onStatutChange,
+  onPageChange,
+  onViewModeChange,
   onSeedDemo,
   onClearAll,
 }: CatalogExplorerProps) {
-  const [viewMode, setViewMode] = useState<'films' | 'links'>('films');
-  const [page, setPage] = useState(1);
   const [expandedFilmIds, setExpandedFilmIds] = useState<Record<number, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   useEffect(() => {
-    setPage(1);
-  }, [films.length, search, mediaType, langue, statut, viewMode]);
+    setExpandedFilmIds({});
+  }, [page, search, mediaType, langue, statut, viewMode]);
 
   const toggleExpand = (id: number) => {
     setExpandedFilmIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -103,19 +117,10 @@ export function CatalogExplorer({
     return `/api/catalog/export?${params.toString()}`;
   };
 
-  const allFlatLinks = films.flatMap((film) =>
-    film.lecteurs.map((lecteur) => ({
-      film,
-      lecteur,
-    })),
-  );
-
-  const activeTotalCount = viewMode === 'films' ? films.length : allFlatLinks.length;
-  const totalPages = Math.max(1, Math.ceil(activeTotalCount / PAGE_SIZE));
-  const safePage = Math.min(page, totalPages);
+  const activeTotalCount = viewMode === 'films' ? totalFilms : totalLecteurs;
+  const safePage = Math.max(1, Math.min(page, totalPages));
   const startIndex = (safePage - 1) * PAGE_SIZE;
-  const paginatedFilms = films.slice(startIndex, startIndex + PAGE_SIZE);
-  const paginatedLinks = allFlatLinks.slice(startIndex, startIndex + PAGE_SIZE);
+  const currentItemsCount = viewMode === 'films' ? films.length : links.length;
 
   return (
     <div className="space-y-6">
@@ -133,25 +138,25 @@ export function CatalogExplorer({
           <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
             <button
               type="button"
-              onClick={() => setViewMode('films')}
+              onClick={() => onViewModeChange('films')}
               className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'films'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Fiches ({films.length})
+              Fiches ({totalFilms})
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('links')}
+              onClick={() => onViewModeChange('links')}
               className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'links'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Liens ({allFlatLinks.length})
+              Liens ({totalLecteurs})
             </button>
           </div>
 
@@ -271,7 +276,7 @@ export function CatalogExplorer({
             <div className="h-10 w-full rounded bg-slate-100" />
             <div className="h-10 w-full rounded bg-slate-100" />
           </div>
-        ) : films.length === 0 ? (
+        ) : currentItemsCount === 0 ? (
           <div className="p-10 text-center">
             <p className="font-display text-base font-semibold text-slate-900">
               Aucune fiche ne correspond à vos critères
@@ -301,7 +306,7 @@ export function CatalogExplorer({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {paginatedLinks.map(({ film, lecteur }) => {
+                {links.map(({ film, lecteur }) => {
                   const key = `flat-${lecteur.id}`;
                   const isCopied = copiedId === key;
                   return (
@@ -375,7 +380,7 @@ export function CatalogExplorer({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {paginatedFilms.map((film) => {
+                {films.map((film) => {
                   const isExpanded = Boolean(expandedFilmIds[film.id]);
                   const activeCount = film.lecteurs.filter((l) => l.statut === 'actif').length;
                   const deadCount = film.lecteurs.filter((l) => l.statut === 'mort').length;
@@ -401,14 +406,14 @@ export function CatalogExplorer({
         {activeTotalCount > PAGE_SIZE && (
           <div className="flex flex-col items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-600 sm:flex-row">
             <span className="font-mono tabular-nums">
-              Affichage {startIndex + 1}–{Math.min(startIndex + PAGE_SIZE, activeTotalCount)} sur{' '}
+              Affichage {startIndex + 1}–{Math.min(startIndex + currentItemsCount, activeTotalCount)} sur{' '}
               {activeTotalCount} · Page {safePage} / {totalPages}
             </span>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                disabled={safePage <= 1}
+                onClick={() => onPageChange(Math.max(1, safePage - 1))}
+                disabled={safePage <= 1 || loading}
                 className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -416,8 +421,8 @@ export function CatalogExplorer({
               </button>
               <button
                 type="button"
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                disabled={safePage >= totalPages}
+                onClick={() => onPageChange(Math.min(totalPages, safePage + 1))}
+                disabled={safePage >= totalPages || loading}
                 className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <span>Suivant</span>

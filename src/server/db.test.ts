@@ -1,0 +1,274 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { MovieStorage } from './db.ts';
+
+function withTempStorage(fn: (storage: MovieStorage) => Promise<void> | void): Promise<void> | void {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-db-test-'));
+  const dbPath = path.join(dir, 'test.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  const storage = new MovieStorage(dbPath);
+  const cleanup = () => {
+    if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
+    if (prevKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+
+  try {
+    const res = fn(storage);
+    if (res && typeof (res as Promise<void>).then === 'function') {
+      return (res as Promise<void>).finally(cleanup);
+    }
+    cleanup();
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+test('queryCatalogPaginated and queryLinksPaginated return exact pages and filtered totals', () => {
+  return withTempStorage((storage) => {
+    const p1 = storage.queryCatalogPaginated({ page: 1, pageSize: 3 });
+    assert.equal(p1.totalFilms, 7);
+    assert.equal(p1.totalPages, 3);
+    assert.equal(p1.films.length, 3);
+    assert.equal(p1.page, 1);
+
+    const p3 = storage.queryCatalogPaginated({ page: 3, pageSize: 3 });
+    assert.equal(p3.films.length, 1);
+    assert.equal(p3.page, 3);
+
+    const animeOnly = storage.queryCatalogPaginated({ mediaType: 'anime', page: 1, pageSize: 10 });
+    assert.equal(animeOnly.totalFilms, 2);
+    assert.equal(animeOnly.totalLecteurs, 3);
+
+    const deadOnly = storage.queryCatalogPaginated({ statut: 'mort', page: 1, pageSize: 10 });
+    assert.equal(deadOnly.totalFilms, 2);
+    assert.equal(deadOnly.totalLecteurs, 2);
+    assert.ok(deadOnly.films.every((f) => f.lecteurs.every((l) => l.statut === 'mort')));
+
+    const linksP1 = storage.queryLinksPaginated({ page: 1, pageSize: 5 });
+    assert.equal(linksP1.links.length, 5);
+    assert.equal(linksP1.totalLecteurs, p1.totalLecteurs);
+    assert.equal(linksP1.totalPages, Math.ceil(linksP1.totalLecteurs / 5));
+  });
+});
+
+test('iterateJoinedRowChunks yields all rows identically to queryJoinedRows', () => {
+  return withTempStorage((storage) => {
+    const streamed: Array<Record<string, unknown>> = [];
+    for (const chunk of storage.iterateJoinedRowChunks({}, 2)) {
+      streamed.push(...chunk);
+    }
+    const all = storage.queryJoinedRows({});
+    assert.equal(streamed.length, all.length);
+    assert.deepEqual(streamed, all);
+  });
+});
+
+test('getLecteursBatch iterates deterministically with keyset pagination', () => {
+  return withTempStorage((storage) => {
+    const collected: number[] = [];
+    let afterId = 0;
+    while (true) {
+      const batch = storage.getLecteursBatch(false, afterId, 4);
+      if (batch.length === 0) break;
+      for (const row of batch) {
+        collected.push(row.id);
+      }
+      afterId = batch[batch.length - 1].id;
+    }
+    assert.equal(collected.length, storage.countLecteurs(false));
+    assert.equal(new Set(collected).size, collected.length);
+  });
+});
+
+test('hydrateFromSupabase streams films and lecteurs into SQLite without truncation', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-hydrate-test-'));
+  const dbPath = path.join(dir, 'hydrate.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://mock-supabase.example.test';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+  const remoteFilms = [
+    {
+      id: 101,
+      media_type: 'anime',
+      titre: 'One Piece — S01E1001',
+      titre_serie: 'One Piece',
+      saison: 1,
+      episode: 1001,
+      code_episode: 'S01E1001',
+      annee: null,
+      slug: 'one-piece-s01e1001',
+      cle_tri: '3_anime|one-piece|001|1001|0000',
+      tmdb_id: '37854',
+      url_source: 'https://source.example.test/anime/one-piece/one-piece-1001-vostfr/',
+      lastmod: '2026-12-03T10:00:00+00:00',
+      date_ajout: '2026-12-03 10:00:00',
+    },
+    {
+      id: 102,
+      media_type: 'film',
+      titre: 'Test Film',
+      titre_serie: null,
+      saison: null,
+      episode: null,
+      code_episode: null,
+      annee: 2025,
+      slug: 'test-film-2025',
+      cle_tri: '1_film|test-film|000|0000|2025',
+      tmdb_id: '12345',
+      url_source: 'https://source.example.test/film/test-film/',
+      lastmod: '2026-12-03T10:05:00+00:00',
+      date_ajout: '2026-12-03 10:05:00',
+    },
+  ];
+
+  const remoteLecteurs = [
+    {
+      film_id: 101,
+      nom_serveur: 'Serveur 1 · Vidzy',
+      fournisseur: 'Vidzy',
+      langue: 'VOSTFR',
+      url_iframe: 'https://cdn.example.test/e/op1001',
+      statut: 'actif',
+      date_verification: '2026-12-03T10:00:00Z',
+    },
+    {
+      film_id: 102,
+      nom_serveur: 'Serveur 1 · MOON',
+      fournisseur: 'MOON',
+      langue: 'VF',
+      url_iframe: 'https://cdn.example.test/e/tf2025',
+      statut: 'actif',
+      date_verification: '2026-12-03T10:05:00Z',
+    },
+  ];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/rest/v1/films')) {
+      return new Response(JSON.stringify(remoteFilms), { status: 200 });
+    }
+    if (url.includes('/rest/v1/lecteurs')) {
+      return new Response(JSON.stringify(remoteLecteurs), { status: 200 });
+    }
+    return new Response('[]', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const storage = new MovieStorage(dbPath);
+    const res = await storage.hydrateFromSupabase();
+    assert.equal(res.hydrated, true);
+    assert.equal(res.films, 2);
+    assert.equal(res.lecteurs, 2);
+
+    const stats = storage.getStats();
+    assert.equal(stats.total_films, 2);
+    assert.equal(stats.total_lecteurs, 2);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('saveDiscoveredSitemap persists entries and metadata across MovieStorage instances', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-sitemap-persist-'));
+  const dbPath = path.join(dir, 'sitemap.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  try {
+    const first = new MovieStorage(dbPath);
+    first.saveDiscoveredSitemap(
+      [
+        { url: 'https://source.example.test/film/a/', lastmod: '2026-12-01T10:00:00Z' },
+        { url: 'https://source.example.test/anime/b/', lastmod: null },
+      ],
+      14,
+      '2026-12-03T12:00:00.000Z',
+    );
+
+    const reopened = new MovieStorage(dbPath);
+    const loaded = reopened.loadDiscoveredSitemap();
+    assert.equal(loaded.subSitemapsCount, 14);
+    assert.equal(loaded.lastDiscoveredAt, '2026-12-03T12:00:00.000Z');
+    assert.equal(loaded.entries.length, 2);
+    assert.equal(loaded.entries[0].url, 'https://source.example.test/anime/b/');
+    assert.equal(loaded.entries[1].lastmod, '2026-12-01T10:00:00Z');
+  } finally {
+    if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
+    if (prevKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hydrateFromSupabase restores sitemap_meta and sitemap_entries when present', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-sitemap-hydrate-'));
+  const dbPath = path.join(dir, 'sitemap-hydrate.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://mock-supabase.example.test';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/rest/v1/films')) {
+      return new Response('[]', { status: 200 });
+    }
+    if (url.includes('/rest/v1/lecteurs')) {
+      return new Response('[]', { status: 200 });
+    }
+    if (url.includes('/rest/v1/sitemap_meta')) {
+      return new Response(
+        JSON.stringify([{ sub_sitemaps_count: 88, last_discovered_at: '2026-12-03T09:00:00Z' }]),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/rest/v1/sitemap_entries')) {
+      return new Response(
+        JSON.stringify([
+          { url: 'https://source.example.test/film/alpha/', lastmod: '2026-12-02T08:00:00Z' },
+        ]),
+        { status: 200 },
+      );
+    }
+    return new Response('[]', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const storage = new MovieStorage(dbPath);
+    const res = await storage.hydrateFromSupabase();
+    assert.equal(res.hydrated, true);
+    const loaded = storage.loadDiscoveredSitemap();
+    assert.equal(loaded.subSitemapsCount, 88);
+    assert.equal(loaded.lastDiscoveredAt, '2026-12-03T09:00:00Z');
+    assert.equal(loaded.entries.length, 1);
+    assert.equal(loaded.entries[0].url, 'https://source.example.test/film/alpha/');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

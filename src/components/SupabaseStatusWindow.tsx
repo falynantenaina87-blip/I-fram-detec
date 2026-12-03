@@ -1,5 +1,6 @@
 import { Database, RefreshCw, X } from 'lucide-react';
-import type { SupabaseStatusSnapshot } from '../types';
+import { formatDurationFr, formatSpeedFr } from '../utils/progress';
+import type { BackgroundSyncSnapshot, SupabaseStatusSnapshot } from '../types';
 
 interface SupabaseStatusBarProps {
   status: SupabaseStatusSnapshot | null;
@@ -90,6 +91,7 @@ interface SupabaseStatusDialogProps {
   status: SupabaseStatusSnapshot | null;
   checking: boolean;
   syncing: boolean;
+  syncProgress?: BackgroundSyncSnapshot | null;
   syncFeedback: string | null;
   onClose: () => void;
   onRefresh: () => Promise<void>;
@@ -102,6 +104,7 @@ export function SupabaseStatusDialog({
   status,
   checking,
   syncing,
+  syncProgress,
   syncFeedback,
   onClose,
   onRefresh,
@@ -109,6 +112,11 @@ export function SupabaseStatusDialog({
   onOpenDeployTab,
 }: SupabaseStatusDialogProps) {
   if (!open) return null;
+
+  const syncPct =
+    syncProgress && syncProgress.total > 0
+      ? Math.min(100, Math.round((syncProgress.current / syncProgress.total) * 100))
+      : 0;
 
   const isConnected = Boolean(status?.ok);
   const isConfigured = Boolean(status?.configured);
@@ -217,6 +225,31 @@ export function SupabaseStatusDialog({
         {status?.error && (
           <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
             {status.error}
+          </div>
+        )}
+
+        {syncing && syncProgress && syncProgress.total > 0 && (
+          <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs text-blue-950">
+            <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
+              <span>
+                {syncProgress.current}/{syncProgress.total} fiches ({syncPct}%)
+              </span>
+              <span className="font-semibold">
+                Restant :{' '}
+                {syncProgress.etaSeconds !== null
+                  ? `~${formatDurationFr(syncProgress.etaSeconds)}`
+                  : 'Calcul...'}
+              </span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-blue-200">
+              <div
+                className="h-full bg-blue-600 transition-all duration-300"
+                style={{ width: `${syncPct}%` }}
+              />
+            </div>
+            <p className="mt-1 font-mono text-[11px] tabular-nums text-blue-800">
+              Vitesse : {formatSpeedFr(syncProgress.ratePerSec, 'fiches')}
+            </p>
           </div>
         )}
 

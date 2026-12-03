@@ -1,18 +1,21 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Bell,
   Bot,
   CheckCircle2,
+  Download,
   FileSearch,
   Pause,
   Play,
   RefreshCw,
   Square,
   Terminal,
+  Upload,
 } from 'lucide-react';
 import { SupabaseStatusBar } from './SupabaseStatusWindow';
+import { formatDurationFr, formatSpeedFr } from '../utils/progress';
 import type {
   CatalogStats,
   RobotNotificationItem,
@@ -43,6 +46,7 @@ interface RobotsWorkspaceProps {
   delayMaxSec: number;
   onDelayChange: (minVal: number, maxVal: number) => void;
   onDiscoverSitemap: () => Promise<void>;
+  onImportSitemap: (file: File) => Promise<void>;
   onStartBatch: () => Promise<void>;
   onPauseBatch: () => Promise<void>;
   onResumeBatch: () => Promise<void>;
@@ -114,6 +118,7 @@ export function RobotsWorkspace({
   delayMaxSec,
   onDelayChange,
   onDiscoverSitemap,
+  onImportSitemap,
   onStartBatch,
   onPauseBatch,
   onResumeBatch,
@@ -129,14 +134,18 @@ export function RobotsWorkspace({
   const [singleLoading, setSingleLoading] = useState(false);
   const [singleResult, setSingleResult] = useState<SingleMovieTestResult | null>(null);
   const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [importLoading, setImportLoading] = useState(false);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const sitemapFileInputRef = useRef<HTMLInputElement | null>(null);
   const [browserNotifPermission, setBrowserNotifPermission] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window
       ? window.Notification.permission
       : 'unsupported',
   );
 
+  const isHydrating = Boolean(robotStatus.hydrating);
   const isBusy =
+    isHydrating ||
     robotStatus.status === 'running' ||
     robotStatus.status === 'paused' ||
     robotStatus.autopilot.runningCycle;
@@ -145,7 +154,35 @@ export function RobotsWorkspace({
       ? Math.min(100, Math.round((robotStatus.current / robotStatus.total) * 100))
       : 0;
 
-  const { autopilot, unreadNotificationsCount } = robotStatus;
+  const { autopilot, unreadNotificationsCount, timing, hydrationProgress } = robotStatus;
+  const unitLabel = timing?.unitLabel || 'éléments';
+  const speedText = formatSpeedFr(timing?.ratePerSec, unitLabel);
+  const elapsedText = timing && timing.elapsedMs > 0 ? formatDurationFr(timing.elapsedMs / 1000) : '—';
+  const etaText =
+    robotStatus.status === 'running'
+      ? timing?.etaSeconds !== null && timing?.etaSeconds !== undefined
+        ? `~${formatDurationFr(timing.etaSeconds)}`
+        : 'Calcul...'
+      : robotStatus.status === 'paused'
+        ? timing?.etaSeconds !== null && timing?.etaSeconds !== undefined
+          ? `En pause (~${formatDurationFr(timing.etaSeconds)})`
+          : 'En pause'
+        : robotStatus.status === 'completed'
+          ? 'Terminé'
+          : robotStatus.status === 'stopped'
+            ? 'Arrêté'
+            : '—';
+
+  const hydrationPct =
+    hydrationProgress && hydrationProgress.total > 0
+      ? Math.min(100, Math.round((hydrationProgress.current / hydrationProgress.total) * 100))
+      : 0;
+  const hydrationPhaseLabel =
+    hydrationProgress?.phase === 'lecteurs'
+      ? 'Lecteurs'
+      : hydrationProgress?.phase === 'sitemap'
+        ? 'Sitemap'
+        : 'Fiches';
 
   const handleDiscover = async () => {
     setDiscoverLoading(true);
@@ -153,6 +190,18 @@ export function RobotsWorkspace({
       await onDiscoverSitemap();
     } finally {
       setDiscoverLoading(false);
+    }
+  };
+
+  const handleSitemapFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportLoading(true);
+    try {
+      await onImportSitemap(file);
+    } finally {
+      setImportLoading(false);
     }
   };
 
@@ -277,6 +326,41 @@ export function RobotsWorkspace({
         onOpenWindow={onOpenSupabaseWindow}
       />
 
+      {isHydrating && (
+        <div
+          role="status"
+          className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-950"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-blue-700" aria-hidden="true" />
+              <span>
+                Restauration depuis Supabase en cours ({hydrationPhaseLabel}) — les robots démarreront dès la fin du chargement.
+              </span>
+            </div>
+            {hydrationProgress && hydrationProgress.total > 0 && (
+              <div className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums text-blue-900">
+                <span>
+                  {hydrationProgress.current}/{hydrationProgress.total} ({hydrationPct}%)
+                </span>
+                <span>Vitesse : {formatSpeedFr(hydrationProgress.ratePerSec, 'lignes')}</span>
+                <span className="font-semibold">
+                  Restant : {hydrationProgress.etaSeconds !== null ? `~${formatDurationFr(hydrationProgress.etaSeconds)}` : 'Calcul...'}
+                </span>
+              </div>
+            )}
+          </div>
+          {hydrationProgress && hydrationProgress.total > 0 && (
+            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-blue-200">
+              <div
+                className="h-full bg-blue-600 transition-all duration-300"
+                style={{ width: `${hydrationPct}%` }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Autopilote autonome 24/7 + Test initial automatique & Notifications */}
       <section aria-label="Autopilote et notifications">
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -292,7 +376,15 @@ export function RobotsWorkspace({
                     </h2>
                     <p className="mt-0.5 text-xs font-medium">
                       {autopilot.runningCycle ? (
-                        <span className="text-blue-700">Cycle autonome en cours d’exécution</span>
+                        <span className="text-blue-700">
+                          Cycle autonome en cours
+                          {robotStatus.activeRobot !== 'idle' && (
+                            <span className="font-mono tabular-nums">
+                              {' '}
+                              · Restant : {etaText}
+                            </span>
+                          )}
+                        </span>
                       ) : autopilot.enabled ? (
                         <span className="text-emerald-700">Autopilote actif</span>
                       ) : (
@@ -591,13 +683,33 @@ export function RobotsWorkspace({
                   </dd>
                 </div>
               </dl>
+
+              {robotStatus.activeRobot === 'sitemap' && (
+                <div className="mt-4 rounded-lg border border-blue-100 bg-blue-50/70 px-3 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 font-mono tabular-nums text-blue-900">
+                    <span>
+                      {robotStatus.current}/{robotStatus.total} ({progressPct}%)
+                    </span>
+                    <span className="font-semibold">Restant : {etaText}</span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-blue-200">
+                    <div
+                      className="h-full bg-blue-600 transition-all duration-300"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                  <p className="mt-1 font-mono text-[11px] tabular-nums text-blue-700">
+                    Vitesse : {speedText}
+                  </p>
+                </div>
+              )}
             </div>
 
-            <div className="mt-6">
+            <div className="mt-6 space-y-2">
               <button
                 type="button"
                 onClick={handleDiscover}
-                disabled={isBusy || discoverLoading}
+                disabled={isBusy || discoverLoading || importLoading}
                 className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RefreshCw
@@ -606,6 +718,46 @@ export function RobotsWorkspace({
                 />
                 <span>{discoverLoading ? 'Analyse en cours...' : 'Analyser le Sitemap'}</span>
               </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                {robotStatus.sitemapSummary.totalDiscovered > 0 ? (
+                  <a
+                    href="/api/robots/sitemap/export"
+                    download="sitemap_cache.json"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Exporter (.json)</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-400 cursor-not-allowed opacity-60 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Exporter (.json)</span>
+                  </button>
+                )}
+
+                <input
+                  ref={sitemapFileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleSitemapFileChange}
+                  className="hidden"
+                  aria-label="Importer un fichier Sitemap JSON"
+                />
+                <button
+                  type="button"
+                  onClick={() => sitemapFileInputRef.current?.click()}
+                  disabled={isBusy || discoverLoading || importLoading}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{importLoading ? 'Import...' : 'Importer (.json)'}</span>
+                </button>
+              </div>
             </div>
           </article>
 
@@ -717,15 +869,35 @@ export function RobotsWorkspace({
                   />
                   <span>Ignorer le cache &lt;lastmod&gt;</span>
                 </label>
+
+                {robotStatus.activeRobot === 'extractor' && (
+                  <div className="rounded-lg border border-blue-100 bg-blue-50/70 px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 font-mono tabular-nums text-blue-900">
+                      <span>
+                        {robotStatus.current}/{robotStatus.total} ({progressPct}%)
+                      </span>
+                      <span className="font-semibold">Restant : {etaText}</span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-blue-200">
+                      <div
+                        className="h-full bg-blue-600 transition-all duration-300"
+                        style={{ width: `${progressPct}%` }}
+                      />
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] tabular-nums text-blue-700">
+                      Vitesse : {speedText} · Écoulé : {elapsedText}
+                    </p>
+                  </div>
+                )}
               </div>
             </div>
 
             <div className="mt-6 flex items-center gap-2">
-              {!isBusy ? (
+              {!isBusy || isHydrating ? (
                 <button
                   type="button"
                   onClick={onStartBatch}
-                  disabled={robotStatus.sitemapSummary.totalDiscovered === 0}
+                  disabled={isHydrating || robotStatus.sitemapSummary.totalDiscovered === 0}
                   className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
                 >
                   <Play className="h-4 w-4" aria-hidden="true" />
@@ -793,6 +965,26 @@ export function RobotsWorkspace({
                   </dd>
                 </div>
               </dl>
+
+              {robotStatus.activeRobot === 'health_check' && (
+                <div className="mt-4 rounded-lg border border-blue-100 bg-blue-50/70 px-3 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 font-mono tabular-nums text-blue-900">
+                    <span>
+                      {robotStatus.current}/{robotStatus.total} ({progressPct}%)
+                    </span>
+                    <span className="font-semibold">Restant : {etaText}</span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-blue-200">
+                    <div
+                      className="h-full bg-blue-600 transition-all duration-300"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                  <p className="mt-1 font-mono text-[11px] tabular-nums text-blue-700">
+                    Vitesse : {speedText}
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="mt-6 flex flex-col gap-2 sm:flex-row">
@@ -926,6 +1118,9 @@ export function RobotsWorkspace({
             <span>
               Progression : {robotStatus.current}/{robotStatus.total} ({progressPct}%)
             </span>
+            <span>Vitesse : {speedText}</span>
+            <span>Écoulé : {elapsedText}</span>
+            <span className="font-semibold text-blue-700">Restant estimé : {etaText}</span>
             <span>Ignorés : {robotStatus.skipped}</span>
             <span>Sauvés : {robotStatus.playersSaved}</span>
             <span>Erreurs : {robotStatus.errors}</span>
