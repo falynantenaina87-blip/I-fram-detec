@@ -977,8 +977,8 @@ export function normalizeWorkerConcurrency(
   engineMode: 'playwright' | 'http',
 ): number {
   const num = Number(requested);
-  const defaultWorkers = engineMode === 'http' ? 3 : 2;
-  const maxWorkers = engineMode === 'http' ? 4 : 2;
+  const defaultWorkers = engineMode === 'http' ? 4 : 2;
+  const maxWorkers = engineMode === 'http' ? 8 : 2;
   if (!Number.isFinite(num) || num <= 0) {
     return defaultWorkers;
   }

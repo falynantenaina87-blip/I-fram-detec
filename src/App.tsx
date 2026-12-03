@@ -183,6 +183,8 @@ export default function App() {
           hydratedSettingsRef.current = true;
           setEngineMode(snap.autopilot.engineMode);
           setConcurrency(snap.autopilot.concurrency);
+          setDelayMinSec(snap.autopilot.delayMinSec);
+          setDelayMaxSec(snap.autopilot.delayMaxSec);
         }
       }
       if (notifRes.ok) {
@@ -611,8 +613,15 @@ export default function App() {
             delayMinSec={delayMinSec}
             delayMaxSec={delayMaxSec}
             onDelayChange={(minVal, maxVal) => {
-              setDelayMinSec(minVal);
-              setDelayMaxSec(Math.max(minVal, maxVal));
+              const safeMin = Math.max(0, Number.isFinite(minVal) ? minVal : 0);
+              const safeMax = Math.max(safeMin, Number.isFinite(maxVal) ? maxVal : safeMin);
+              setDelayMinSec(safeMin);
+              setDelayMaxSec(safeMax);
+              void fetch('/api/robots/autopilot/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ delay_min_sec: safeMin, delay_max_sec: safeMax }),
+              }).then(() => fetchConfigAndRobotStatus());
             }}
             onDiscoverSitemap={handleDiscoverSitemap}
             onImportSitemap={handleImportSitemapFile}

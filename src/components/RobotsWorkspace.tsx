@@ -789,9 +789,9 @@ export function RobotsWorkspace({
                     className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800"
                   >
                     <option value="playwright">
-                      Playwright Hybride {config.chromiumAvailable ? '(Prêt)' : '(Fallback HTTP)'}
+                      Auto-Hybride HTTP + Playwright {config.chromiumAvailable ? '(Prêt)' : '(HTTP seul)'}
                     </option>
-                    <option value="http">HTTP / API Rapide</option>
+                    <option value="http">HTTP / API Rapide (0 RAM Chrome)</option>
                   </select>
                 </div>
 
@@ -808,14 +808,16 @@ export function RobotsWorkspace({
                   >
                     <option value={1}>1 ouvrier (Prudent)</option>
                     <option value={2}>2 ouvriers (Équilibré)</option>
-                    <option value={3}>3 ouvriers (Recommandé HTTP)</option>
-                    <option value={4}>4 ouvriers (Rapide HTTP)</option>
+                    <option value={3}>3 ouvriers (Standard)</option>
+                    <option value={4}>4 ouvriers (Rapide)</option>
+                    <option value={6}>6 ouvriers (Turbo · Recommandé Render)</option>
+                    <option value={8}>8 ouvriers (Max · Ultra-rapide)</option>
                   </select>
                 </div>
 
-                {engineMode === 'playwright' && config.chromiumAvailable && concurrency > 2 && (
-                  <p className="text-[11px] leading-snug text-amber-700">
-                    Sous Playwright (512 Mo RAM), limité à 2 onglets. Choisissez « HTTP / API Rapide » pour activer x{concurrency}.
+                {engineMode === 'playwright' && config.chromiumAvailable && (
+                  <p className="text-[11px] leading-snug text-slate-500">
+                    Les {concurrency} ouvriers extraient d’abord en HTTP ultra-rapide et n’ouvrent Chromium (1 onglet sécurisé) que si une fiche exige JavaScript.
                   </p>
                 )}
 
@@ -825,9 +827,9 @@ export function RobotsWorkspace({
                     <input
                       type="number"
                       aria-label="Délai minimum en secondes"
-                      min={0.5}
+                      min={0}
                       max={15}
-                      step={0.5}
+                      step={0.1}
                       value={delayMinSec}
                       disabled={isBusy}
                       onChange={(e) => onDelayChange(Number(e.target.value), delayMaxSec)}
@@ -837,9 +839,9 @@ export function RobotsWorkspace({
                     <input
                       type="number"
                       aria-label="Délai maximum en secondes"
-                      min={1}
+                      min={0}
                       max={30}
-                      step={0.5}
+                      step={0.1}
                       value={delayMaxSec}
                       disabled={isBusy}
                       onChange={(e) => onDelayChange(delayMinSec, Number(e.target.value))}

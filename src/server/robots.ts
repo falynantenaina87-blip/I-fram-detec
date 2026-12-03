@@ -401,8 +401,8 @@ export class RobotOrchestrator {
   private addLog(message: string): void {
     const timeLabel = new Date().toTimeString().slice(0, 8);
     this.logs.push(`[${timeLabel}] ${message}`);
-    if (this.logs.length > 300) {
-      this.logs = this.logs.slice(-300);
+    if (this.logs.length > 200) {
+      this.logs = this.logs.slice(-200);
     }
   }
 
@@ -501,6 +501,28 @@ export class RobotOrchestrator {
     return headers;
   }
 
+  private async readBodyPrefix(resp: globalThis.Response, maxBytes = 16384): Promise<string> {
+    if (!resp.body) {
+      return (await resp.text()).slice(0, maxBytes);
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let totalBytes = 0;
+    let text = '';
+    try {
+      while (totalBytes < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        totalBytes += value.byteLength;
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+    return text;
+  }
+
   private async checkDeadLink(
     iframeUrl: string,
     referer: string,
@@ -508,7 +530,7 @@ export class RobotOrchestrator {
     try {
       const safeUrl = validatePublicHttpUrl(iframeUrl);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 9000);
+      const timer = setTimeout(() => controller.abort(), 4000);
       try {
         const resp = await fetch(safeUrl, {
           method: 'GET',
@@ -520,7 +542,17 @@ export class RobotOrchestrator {
           redirect: 'follow',
           signal: controller.signal,
         });
-        const body = await resp.text();
+        if (
+          resp.status === 404 ||
+          resp.status === 410 ||
+          resp.status === 403 ||
+          resp.status === 429 ||
+          resp.status >= 500
+        ) {
+          await resp.body?.cancel().catch(() => undefined);
+          return evaluateDeadLinkResponse(resp.status, '');
+        }
+        const body = await this.readBodyPrefix(resp, 16384);
         return evaluateDeadLinkResponse(resp.status, body);
       } finally {
         clearTimeout(timer);
@@ -573,7 +605,10 @@ export class RobotOrchestrator {
         this.currentUrl = candidate;
         try {
           const safeCandidate = validatePublicHttpUrl(candidate, sourceHost);
-          const resp = await fetch(safeCandidate, { headers: this.buildHeaders(baseUrl) });
+          const resp = await fetch(safeCandidate, {
+            headers: this.buildHeaders(baseUrl),
+            signal: AbortSignal.timeout(20000),
+          });
           if (!resp.ok) {
             lastHttpError = `HTTP ${resp.status} sur ${candidate}`;
             continue;
@@ -607,7 +642,10 @@ export class RobotOrchestrator {
       if (matchedEntrypoint === `${baseUrl}/sitemap_index.xml`) {
         try {
           const recentUrl = validatePublicHttpUrl(`${baseUrl}/sitemap.xml`, sourceHost);
-          const recentResp = await fetch(recentUrl, { headers: this.buildHeaders(baseUrl) });
+          const recentResp = await fetch(recentUrl, {
+            headers: this.buildHeaders(baseUrl),
+            signal: AbortSignal.timeout(20000),
+          });
           if (recentResp.ok) {
             const recentXml = await recentResp.text();
             const recentParsed = parseMovieSitemap(recentXml);
@@ -644,7 +682,7 @@ export class RobotOrchestrator {
       }
 
       if (subSitemaps.length > 0) {
-        const BATCH_SIZE = 6;
+        const BATCH_SIZE = 12;
         this.workersActive = Math.min(BATCH_SIZE, subSitemaps.length);
         this.addLog(
           `Sous-sitemaps médias détectés : ${subSitemaps.length} (renfort parallèle x${this.workersActive})`,
@@ -655,7 +693,10 @@ export class RobotOrchestrator {
             batch.map(async (rawSmUrl) => {
               const smUrl = validatePublicHttpUrl(rawSmUrl, sourceHost);
               try {
-                const smResp = await fetch(smUrl, { headers: this.buildHeaders(baseUrl) });
+                const smResp = await fetch(smUrl, {
+                  headers: this.buildHeaders(baseUrl),
+                  signal: AbortSignal.timeout(20000),
+                });
                 if (!smResp.ok) {
                   return { smUrl, parsed: null as SitemapEntry[] | null, errMsg: `HTTP ${smResp.status}` };
                 }
@@ -780,8 +821,12 @@ export class RobotOrchestrator {
     cleTri: string;
     tmdbId: string | null;
     lecteurs: Array<PlayerUpsertInput & { detail: string }>;
+    needsBrowserFallback: boolean;
   }> {
-    const resp = await fetch(movieUrl, { headers: this.buildHeaders(movieUrl) });
+    const resp = await fetch(movieUrl, {
+      headers: this.buildHeaders(movieUrl),
+      signal: AbortSignal.timeout(20000),
+    });
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} lors du chargement de la fiche`);
     }
@@ -825,10 +870,19 @@ export class RobotOrchestrator {
       .text()
       .trim();
 
+    const hostSelectOptionCount = $(
+      'select.host-select option, select.selectpicker.host-select option',
+    ).filter((_, el) => {
+      const label = $(el).text().trim();
+      return Boolean(label) && !/choisir|select|aucun/i.test(label);
+    }).length;
+    const hasCfpButtons = $('button.cfp-menu-btn, button.cfp-item').length > 0;
+
     const lecteursMap = new Map<string, PlayerUpsertInput & { detail: string }>();
 
     // 1. Sources Madara embarquées directement dans le script HTML (thisChapterSources)
-    for (const srcItem of extractMadaraChapterSources(html)) {
+    const embeddedSources = extractMadaraChapterSources(html);
+    for (const srcItem of embeddedSources) {
       if (!lecteursMap.has(srcItem.iframeUrl)) {
         const playerInfo = normalizePlayerInfo({
           rawServerLabel: srcItem.serverLabel,
@@ -870,7 +924,8 @@ export class RobotOrchestrator {
       }
     });
 
-    // Tentative d'appel direct /wp-json/coflix/v1/resolve si TMDB/PID détectés
+    // 3. Tentative d'appel direct /wp-json/coflix/v1/resolve si TMDB/PID détectés
+    let resolveApiCount = 0;
     if (tmdbId) {
       const origin = new URL(movieUrl).origin;
       const resolveType = preNorm.media_type === 'film' ? 'movie' : 'tv';
@@ -878,7 +933,10 @@ export class RobotOrchestrator {
         pid ? `&pid=${encodeURIComponent(pid)}` : ''
       }`;
       try {
-        const resolveResp = await fetch(resolveUrl, { headers: this.buildHeaders(movieUrl) });
+        const resolveResp = await fetch(resolveUrl, {
+          headers: this.buildHeaders(movieUrl),
+          signal: AbortSignal.timeout(15000),
+        });
         if (resolveResp.ok) {
           const resolveJson = (await resolveResp.json()) as Record<string, unknown>;
           const key = typeof resolveJson.k === 'string' ? resolveJson.k : null;
@@ -888,20 +946,28 @@ export class RobotOrchestrator {
               ? resolveJson.players
               : [];
 
-          for (let idx = 0; idx < items.length; idx += 1) {
-            const item = items[idx] as Record<string, unknown>;
-            const directUrl = extractIframeFromPayload(item);
-            let finalUrl = directUrl;
+          const resolvedItems = await Promise.all(
+            items.map(async (rawItem, idx) => {
+              const item = rawItem as Record<string, unknown>;
+              let finalUrl = extractIframeFromPayload(item);
 
-            if (!finalUrl && key) {
-              const playUrl = `${origin}/wp-json/coflix/v1/play?k=${encodeURIComponent(key)}&i=${idx}`;
-              const playResp = await fetch(playUrl, { headers: this.buildHeaders(movieUrl) });
-              if (playResp.ok) {
-                const playData = await playResp.json();
-                finalUrl = extractIframeFromPayload(playData);
+              if (!finalUrl && key) {
+                const playUrl = `${origin}/wp-json/coflix/v1/play?k=${encodeURIComponent(key)}&i=${idx}`;
+                const playResp = await fetch(playUrl, {
+                  headers: this.buildHeaders(movieUrl),
+                  signal: AbortSignal.timeout(15000),
+                }).catch(() => null);
+                if (playResp?.ok) {
+                  const playData = await playResp.json().catch(() => null);
+                  finalUrl = extractIframeFromPayload(playData);
+                }
               }
-            }
 
+              return { idx, item, finalUrl };
+            }),
+          );
+
+          for (const { idx, item, finalUrl } of resolvedItems) {
             if (finalUrl && !isIgnoredIframeUrl(finalUrl) && !lecteursMap.has(finalUrl)) {
               const rawServer = String(item.server || `Serveur ${idx + 1}`);
               const rawItem = String(item.label || item.name || item.lang || '');
@@ -918,6 +984,7 @@ export class RobotOrchestrator {
                 statut: 'actif',
                 detail: 'API resolve/play',
               });
+              resolveApiCount += 1;
             }
           }
         }
@@ -927,7 +994,12 @@ export class RobotOrchestrator {
     }
 
     const lecteurs = sortLecteursDeterministically(Array.from(lecteursMap.values()));
-    if (verifyDeadLinks && lecteurs.length > 0) {
+    const needsBrowserFallback =
+      lecteurs.length === 0 ||
+      (hasCfpButtons && resolveApiCount === 0) ||
+      (hostSelectOptionCount > 1 && embeddedSources.length === 0 && resolveApiCount === 0);
+
+    if (verifyDeadLinks && lecteurs.length > 0 && !needsBrowserFallback) {
       await Promise.all(
         lecteurs.map(async (l) => {
           const res = await this.checkDeadLink(l.url_iframe, movieUrl);
@@ -949,6 +1021,7 @@ export class RobotOrchestrator {
       cleTri: preNorm.cle_tri,
       tmdbId,
       lecteurs: sortLecteursDeterministically(lecteurs),
+      needsBrowserFallback,
     };
   }
 
@@ -1039,11 +1112,18 @@ export class RobotOrchestrator {
     page.on('response', onResponse);
 
     try {
-      await page.goto(movieUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      await page
-        .waitForResponse((r) => r.url().includes('/wp-json/coflix/v1/resolve'), { timeout: 6000 })
-        .catch(() => undefined);
-      await page.waitForTimeout(1500);
+      await page.goto(movieUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      const initialHtml = await page.content().catch(() => '');
+      const hasEmbeddedChapterSources = /var\s+thisChapterSources\s*=/i.test(initialHtml);
+      if (!hasEmbeddedChapterSources) {
+        await Promise.race([
+          page.waitForResponse((r) => r.url().includes('/wp-json/coflix/v1/resolve'), { timeout: 3500 }),
+          page.waitForSelector('select.host-select, button.cfp-menu-btn, button.cfp-item, iframe', {
+            timeout: 3500,
+          }),
+        ]).catch(() => undefined);
+        await page.waitForTimeout(450);
+      }
 
       const pageMeta = await page
         .evaluate(() => {
@@ -1181,9 +1261,19 @@ export class RobotOrchestrator {
         prevPlayCount: number,
         prevFrames: Set<string>,
       ): Promise<string[]> => {
-        await page.waitForTimeout(2800);
-        const nowFrames = await readAllFrameIframes();
-        const freshFrames = nowFrames.filter((u) => !prevFrames.has(u));
+        let nowFrames: string[] = [];
+        let freshFrames: string[] = [];
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          await page.waitForTimeout(250);
+          nowFrames = await readAllFrameIframes();
+          freshFrames = nowFrames.filter((u) => !prevFrames.has(u));
+          if (
+            freshFrames.some((u) => !isContainerIframeUrl(u)) ||
+            latestPlayUrls.length > prevPlayCount
+          ) {
+            break;
+          }
+        }
         const candidates: string[] = [];
 
         const nonContainers = freshFrames.filter((u) => !isContainerIframeUrl(u));
@@ -1470,8 +1560,11 @@ export class RobotOrchestrator {
         '--no-sandbox',
         '--disable-dev-shm-usage',
         '--disable-gpu',
+        '--disable-software-rasterizer',
         '--disable-extensions',
         '--disable-background-networking',
+        '--renderer-process-limit=1',
+        '--js-flags=--max-old-space-size=128',
         '--mute-audio',
       ],
     });
@@ -1481,6 +1574,34 @@ export class RobotOrchestrator {
       viewport: { width: 1366, height: 900 },
       locale: 'fr-FR',
       timezoneId: 'Europe/Paris',
+    });
+
+    await context.route('**/*', (route) => {
+      const req = route.request();
+      const resourceType = req.resourceType();
+      if (
+        resourceType === 'image' ||
+        resourceType === 'stylesheet' ||
+        resourceType === 'font' ||
+        resourceType === 'media' ||
+        resourceType === 'texttrack' ||
+        resourceType === 'manifest' ||
+        resourceType === 'eventsource' ||
+        resourceType === 'websocket'
+      ) {
+        return route.abort();
+      }
+      const reqUrl = req.url().toLowerCase();
+      if (
+        reqUrl.includes('googlesyndication.com') ||
+        reqUrl.includes('doubleclick.net') ||
+        reqUrl.includes('googletagmanager.com') ||
+        reqUrl.includes('google-analytics.com') ||
+        reqUrl.includes('facebook.net')
+      ) {
+        return route.abort();
+      }
+      return route.continue();
     });
 
     await context.addInitScript(
@@ -1526,7 +1647,17 @@ export class RobotOrchestrator {
       lecteurs: Array<PlayerUpsertInput & { detail: string }>;
     };
 
-    if (preferPlaywright && hasChromium) {
+    let httpCandidate: Awaited<ReturnType<RobotOrchestrator['extractMovieViaHttp']>> | null = null;
+    let httpError: Error | null = null;
+    try {
+      httpCandidate = await this.extractMovieViaHttp(safeUrl, verifyDeadLinks);
+    } catch (err) {
+      httpError = err instanceof Error ? err : new Error('Échec HTTP');
+    }
+
+    if (httpCandidate && (!httpCandidate.needsBrowserFallback || !preferPlaywright || !hasChromium)) {
+      extracted = httpCandidate;
+    } else if (preferPlaywright && hasChromium) {
       const { browser, context } = await this.launchPlaywrightBrowser(new URL(safeUrl).origin);
       try {
         extracted = await this.extractMovieWithPlaywrightContext(context, safeUrl, verifyDeadLinks);
@@ -1534,8 +1665,10 @@ export class RobotOrchestrator {
         await context.close().catch(() => undefined);
         await browser.close().catch(() => undefined);
       }
+    } else if (httpError) {
+      throw httpError;
     } else {
-      extracted = await this.extractMovieViaHttp(safeUrl, verifyDeadLinks);
+      extracted = httpCandidate!;
     }
 
     const filmMeta = {
@@ -1619,7 +1752,7 @@ export class RobotOrchestrator {
       options.engineMode === 'playwright' && Boolean(detectChromiumExecutable());
     const workerCount = normalizeWorkerConcurrency(
       options.concurrency ?? this.db.getAutopilotConfig().concurrency,
-      usePlaywright ? 'playwright' : 'http',
+      'http',
     );
     const runPreflight = options.autoPreflight !== false;
 
@@ -1667,7 +1800,7 @@ export class RobotOrchestrator {
     this.progressTracker.start(pendingEntries.length, 'fiches');
     this.addLog(
       `Robot Extracteur + Renfort x${workerCount} démarré (${
-        usePlaywright ? 'Playwright Hybride' : 'HTTP/API Rapide'
+        usePlaywright ? 'Auto-Hybride HTTP d’abord + Playwright 1 onglet' : 'HTTP/API Rapide'
       }) : ${pendingEntries.length} fiche(s) à traiter (${this.skipped} déjà à jour).`,
     );
 
@@ -1675,6 +1808,152 @@ export class RobotOrchestrator {
     let cursor = 0;
     let completedInRun = 0;
     let consecutiveBlocks = 0;
+
+    // Gestionnaire paresseux et sérialisé pour Chromium (strictement 1 onglet actif max pour protéger les 512 Mo RAM)
+    let fallbackBrowser: Browser | null = null;
+    let fallbackContext: BrowserContext | null = null;
+    let fallbackUses = 0;
+    let playwrightQueue: Promise<void> = Promise.resolve();
+    const MAX_BROWSER_USES = process.env.RENDER ? 15 : 40;
+    const RSS_PRESSURE_BYTES = 360 * 1024 * 1024;
+
+    const closeFallbackBrowser = async (): Promise<void> => {
+      const ctx = fallbackContext;
+      const br = fallbackBrowser;
+      fallbackContext = null;
+      fallbackBrowser = null;
+      fallbackUses = 0;
+      if (ctx) await ctx.close().catch(() => undefined);
+      if (br) await br.close().catch(() => undefined);
+    };
+
+    const runPlaywrightFallback = async (movieUrl: string) => {
+      let resultPromise!: Promise<
+        Awaited<ReturnType<RobotOrchestrator['extractMovieWithPlaywrightContext']>>
+      >;
+      const task = playwrightQueue.then(async () => {
+        if (fallbackBrowser && !fallbackBrowser.isConnected()) {
+          await closeFallbackBrowser();
+        }
+        if (!fallbackBrowser || !fallbackContext) {
+          const launched = await this.launchPlaywrightBrowser();
+          fallbackBrowser = launched.browser;
+          fallbackContext = launched.context;
+          fallbackUses = 0;
+        }
+        try {
+          const res = await this.extractMovieWithPlaywrightContext(
+            fallbackContext,
+            movieUrl,
+            options.verifyDeadLinks,
+          );
+          fallbackUses += 1;
+          const rss = process.memoryUsage().rss;
+          if (fallbackUses >= MAX_BROWSER_USES || (process.env.RENDER && rss > RSS_PRESSURE_BYTES)) {
+            await closeFallbackBrowser();
+          }
+          return res;
+        } catch (err) {
+          await closeFallbackBrowser();
+          throw err;
+        }
+      });
+      resultPromise = task;
+      playwrightQueue = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return resultPromise;
+    };
+
+    const extractSmart = async (movieUrl: string) => {
+      let httpCandidate: Awaited<ReturnType<RobotOrchestrator['extractMovieViaHttp']>> | null = null;
+      let httpError: Error | null = null;
+      try {
+        httpCandidate = await this.extractMovieViaHttp(movieUrl, options.verifyDeadLinks);
+      } catch (err) {
+        httpError = err instanceof Error ? err : new Error('Échec HTTP');
+      }
+
+      if (httpCandidate && (!httpCandidate.needsBrowserFallback || !usePlaywright)) {
+        return httpCandidate;
+      }
+
+      if (usePlaywright) {
+        const msg = httpError?.message.toLowerCase() || '';
+        const retryInBrowser =
+          Boolean(httpCandidate?.needsBrowserFallback) ||
+          msg.includes('403') ||
+          msg.includes('503') ||
+          msg.includes('cloudflare');
+        if (retryInBrowser) {
+          return runPlaywrightFallback(movieUrl);
+        }
+      }
+
+      if (httpError) {
+        throw httpError;
+      }
+      return httpCandidate!;
+    };
+
+    const supabasePendingBatch: Array<{
+      rawTitre: string;
+      tmdbId: string | null;
+      urlSource: string;
+      lastmod: string | null;
+      lecteurs: PlayerUpsertInput[];
+      metadata: {
+        media_type: MediaType;
+        titre_serie: string | null;
+        saison: number | null;
+        episode: number | null;
+        code_episode: string | null;
+        annee: number | null;
+        slug: string;
+        cle_tri: string;
+      };
+    }> = [];
+    let activeFlushPromise: Promise<void> = Promise.resolve();
+    let flushInFlight = false;
+    let savedSinceCheckpoint = 0;
+
+    const flushSupabaseBatch = async (force = false): Promise<void> => {
+      if (!this.db.isSupabaseConfigured()) return;
+      if (!force && supabasePendingBatch.length < 25) return;
+      if (supabasePendingBatch.length === 0) {
+        if (force) await activeFlushPromise;
+        return;
+      }
+
+      if (flushInFlight) {
+        await activeFlushPromise;
+      }
+
+      if (supabasePendingBatch.length === 0) return;
+      const itemsToSync = supabasePendingBatch.splice(0, 50);
+      flushInFlight = true;
+      activeFlushPromise = (async () => {
+        try {
+          const res = await this.db.syncFilmsBatchToSupabase(itemsToSync);
+          if (res.errors.length > 0) {
+            this.addLog(`⚠ Synchro Supabase batch : ${res.errors[0]}`);
+          } else {
+            this.addLog(`  ↳ Lot synchronisé vers Supabase (${res.filmsSynced} fiches, ${res.lecteursSynced} lecteurs).`);
+          }
+        } catch (err) {
+          this.addLog(`⚠ Synchro Supabase batch : ${err instanceof Error ? err.message : 'Erreur réseau'}`);
+        } finally {
+          flushInFlight = false;
+        }
+      })();
+      if (force) {
+        await activeFlushPromise;
+        if (supabasePendingBatch.length > 0) {
+          await flushSupabaseBatch(true);
+        }
+      }
+    };
 
     const persistExtracted = async (
       entry: SitemapEntry,
@@ -1691,6 +1970,7 @@ export class RobotOrchestrator {
         tmdbId: string | null;
         lecteurs: Array<PlayerUpsertInput & { detail: string }>;
       },
+      syncImmediately = false,
     ) => {
       const filmMeta = {
         media_type: extracted.mediaType,
@@ -1713,17 +1993,43 @@ export class RobotOrchestrator {
       const savedCount = this.db.saveLecteurs(filmId, extracted.lecteurs);
       this.playersSaved += savedCount;
       this.deadDetected += extracted.lecteurs.filter((l) => l.statut === 'mort').length;
+      savedSinceCheckpoint += 1;
+      if (savedSinceCheckpoint >= 200) {
+        savedSinceCheckpoint = 0;
+        this.db.checkpointWal();
+      }
 
-      const syncRes = await this.db.syncFilmToSupabase(
-        extracted.titre,
-        extracted.tmdbId,
-        entry.url,
-        entry.lastmod,
-        extracted.lecteurs,
-        filmMeta,
-      );
+      if (syncImmediately) {
+        const syncRes = await this.db.syncFilmToSupabase(
+          extracted.titre,
+          extracted.tmdbId,
+          entry.url,
+          entry.lastmod,
+          extracted.lecteurs,
+          filmMeta,
+        );
+        return { savedCount, syncRes };
+      }
 
-      return { savedCount, syncRes };
+      if (this.db.isSupabaseConfigured()) {
+        supabasePendingBatch.push({
+          rawTitre: extracted.titre,
+          tmdbId: extracted.tmdbId,
+          urlSource: entry.url,
+          lastmod: entry.lastmod,
+          lecteurs: extracted.lecteurs,
+          metadata: filmMeta,
+        });
+        await flushSupabaseBatch(false);
+      }
+
+      return {
+        savedCount,
+        syncRes: {
+          synced: this.db.isSupabaseConfigured(),
+          savedLecteurs: savedCount,
+        },
+      };
     };
 
     try {
@@ -1735,23 +2041,8 @@ export class RobotOrchestrator {
         this.currentUrl = firstEntry.url;
         this.addLog(`Test automatique initial sur la 1ère fiche : ${firstEntry.url}`);
 
-        let firstBrowser: Browser | null = null;
-        let firstContext: BrowserContext | null = null;
         try {
-          if (usePlaywright) {
-            const launched = await this.launchPlaywrightBrowser();
-            firstBrowser = launched.browser;
-            firstContext = launched.context;
-          }
-
-          const extracted =
-            usePlaywright && firstContext
-              ? await this.extractMovieWithPlaywrightContext(
-                  firstContext,
-                  firstEntry.url,
-                  options.verifyDeadLinks,
-                )
-              : await this.extractMovieViaHttp(firstEntry.url, options.verifyDeadLinks);
+          const extracted = await extractSmart(firstEntry.url);
 
           if (extracted.lecteurs.length === 0) {
             this.errors += 1;
@@ -1779,7 +2070,7 @@ export class RobotOrchestrator {
             return { preflightOk: false };
           }
 
-          const { savedCount, syncRes } = await persistExtracted(firstEntry, extracted);
+          const { savedCount, syncRes } = await persistExtracted(firstEntry, extracted, true);
           if (this.db.isSupabaseConfigured() && !syncRes.synced && syncRes.error) {
             this.errors += 1;
             const diag = diagnosePreflightFailure({
@@ -1842,7 +2133,7 @@ export class RobotOrchestrator {
           this.addLog(`[${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`);
         } catch (err) {
           this.errors += 1;
-          const errMsg = err instanceof Error ? err.message : 'Échec';
+          const errMsg = (err instanceof Error ? err.message : 'Échec').slice(0, 220);
           const diag = diagnosePreflightFailure({ errorMessage: errMsg, url: firstEntry.url });
           this.preflightResult = {
             ok: false,
@@ -1864,124 +2155,101 @@ export class RobotOrchestrator {
           });
           this.status = 'error';
           return { preflightOk: false };
-        } finally {
-          if (firstContext) await firstContext.close().catch(() => undefined);
-          if (firstBrowser) await firstBrowser.close().catch(() => undefined);
         }
       }
 
-      // 2. Exécution parallèle avec Robot Renfort (chunks réduits en Playwright pour recycler Chromium sans pic RAM)
-      const chunkSize = usePlaywright
-        ? process.env.RENDER
-          ? 50
-          : 200
-        : pendingEntries.length;
-      while (cursor < pendingEntries.length && !this.stopRequested) {
-        const chunkEnd = Math.min(pendingEntries.length, cursor + chunkSize);
-        const remainingInChunk = chunkEnd - cursor;
-        const activePoolSize = Math.max(1, Math.min(workerCount, remainingInChunk));
+      // 2. Exécution parallèle avec Robot Renfort HTTP-first (x1..x8) + Playwright 1 onglet uniquement sur besoin JS
+      const remainingEntriesCount = Math.max(0, pendingEntries.length - cursor);
+      if (remainingEntriesCount > 0 && !this.stopRequested) {
+        const activePoolSize = Math.max(1, Math.min(workerCount, remainingEntriesCount));
         this.workersActive = activePoolSize;
 
-        let browser: Browser | null = null;
-        let context: BrowserContext | null = null;
+        const runWorker = async (workerId: number): Promise<void> => {
+          while (!this.stopRequested) {
+            while (this.pauseRequested && !this.stopRequested) {
+              this.status = 'paused';
+              await sleep(400);
+            }
+            if (this.stopRequested) {
+              this.status = 'stopped';
+              break;
+            }
+            if (cursor >= pendingEntries.length) {
+              break;
+            }
 
-        try {
-          if (usePlaywright) {
-            const launched = await this.launchPlaywrightBrowser();
-            browser = launched.browser;
-            context = launched.context;
-          }
+            const idx = cursor;
+            cursor += 1;
+            const entry = pendingEntries[idx];
 
-          const runWorker = async (workerId: number): Promise<void> => {
-            while (!this.stopRequested) {
-              while (this.pauseRequested && !this.stopRequested) {
-                this.status = 'paused';
-                await sleep(400);
+            this.status = 'running';
+            this.current = this.skipped + idx + 1;
+            this.currentUrl = entry.url;
+
+            try {
+              const extracted = await extractSmart(entry.url);
+
+              consecutiveBlocks = 0;
+              const { savedCount } = await persistExtracted(entry, extracted, false);
+              const syncSuffix = this.db.isSupabaseConfigured() ? ' · Batch Supabase' : '';
+
+              completedInRun += 1;
+              this.progressTracker.update(completedInRun, pendingEntries.length);
+              this.addLog(
+                `[Ouvrier ${workerId} · ${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`,
+              );
+
+              if (process.env.RENDER && completedInRun % 50 === 0 && process.memoryUsage().rss > RSS_PRESSURE_BYTES) {
+                this.db.checkpointWal();
+                await sleep(250);
               }
-              if (this.stopRequested) {
-                this.status = 'stopped';
-                break;
-              }
-              if (cursor >= chunkEnd) {
-                break;
-              }
+            } catch (err) {
+              this.errors += 1;
+              completedInRun += 1;
+              this.progressTracker.update(completedInRun, pendingEntries.length);
+              const errMsg = (err instanceof Error ? err.message : 'Échec').slice(0, 220);
+              this.addLog(
+                `Erreur [Ouvrier ${workerId} · ${this.current}/${this.total}] ${entry.url} : ${errMsg}`,
+              );
 
-              const idx = cursor;
-              cursor += 1;
-              const entry = pendingEntries[idx];
-
-              this.status = 'running';
-              this.current = this.skipped + idx + 1;
-              this.currentUrl = entry.url;
-
-              try {
-                const extracted =
-                  usePlaywright && context
-                    ? await this.extractMovieWithPlaywrightContext(
-                        context,
-                        entry.url,
-                        options.verifyDeadLinks,
-                      )
-                    : await this.extractMovieViaHttp(entry.url, options.verifyDeadLinks);
-
-                consecutiveBlocks = 0;
-                const { savedCount, syncRes } = await persistExtracted(entry, extracted);
-                const syncSuffix = this.db.isSupabaseConfigured()
-                  ? syncRes.synced
-                    ? ' · Supabase OK'
-                    : ` · Supabase erreur (${syncRes.error || 'inconnue'})`
-                  : '';
-
-                completedInRun += 1;
-                this.progressTracker.update(completedInRun, pendingEntries.length);
-                this.addLog(
-                  `[Ouvrier ${workerId} · ${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`,
-                );
-              } catch (err) {
-                this.errors += 1;
-                completedInRun += 1;
-                this.progressTracker.update(completedInRun, pendingEntries.length);
-                const errMsg = err instanceof Error ? err.message : 'Échec';
-                this.addLog(
-                  `Erreur [Ouvrier ${workerId} · ${this.current}/${this.total}] ${entry.url} : ${errMsg}`,
-                );
-
-                const lowerErr = errMsg.toLowerCase();
-                if (
-                  lowerErr.includes('403') ||
-                  lowerErr.includes('429') ||
-                  lowerErr.includes('503') ||
-                  lowerErr.includes('cloudflare') ||
-                  lowerErr.includes('timeout')
-                ) {
-                  consecutiveBlocks += 1;
-                  if (consecutiveBlocks >= 5) {
-                    consecutiveBlocks = 0;
-                    this.addLog(
-                      'Protection anti-bot détectée : pause automatique 8s du renfort pour préserver l’IP.',
-                    );
-                    await sleep(8000);
-                  }
+              const lowerErr = errMsg.toLowerCase();
+              if (
+                lowerErr.includes('403') ||
+                lowerErr.includes('429') ||
+                lowerErr.includes('503') ||
+                lowerErr.includes('cloudflare') ||
+                lowerErr.includes('timeout')
+              ) {
+                consecutiveBlocks += 1;
+                if (consecutiveBlocks >= 5) {
+                  consecutiveBlocks = 0;
+                  this.addLog(
+                    'Protection anti-bot détectée : pause automatique 6s du renfort pour préserver l’IP.',
+                  );
+                  await sleep(6000);
                 }
               }
+            }
 
-              if (cursor < chunkEnd && !this.stopRequested) {
-                const minMs = Math.max(0.5, options.delayMinSec) * 1000;
-                const maxMs = Math.max(minMs, options.delayMaxSec * 1000);
+            if (cursor < pendingEntries.length && !this.stopRequested) {
+              const minMs = Math.max(0, options.delayMinSec) * 1000;
+              const maxMs = Math.max(minMs, options.delayMaxSec * 1000);
+              if (maxMs > 5) {
                 const delayMs = minMs + Math.random() * (maxMs - minMs);
-                await sleep(delayMs);
+                if (delayMs > 5) {
+                  await sleep(delayMs);
+                }
               }
             }
-          };
+          }
+        };
 
-          await Promise.all(
-            Array.from({ length: activePoolSize }, (_, wIdx) => runWorker(wIdx + 1)),
-          );
-        } finally {
-          if (context) await context.close().catch(() => undefined);
-          if (browser) await browser.close().catch(() => undefined);
-        }
+        await Promise.all(
+          Array.from({ length: activePoolSize }, (_, wIdx) => runWorker(wIdx + 1)),
+        );
       }
+
+      await flushSupabaseBatch(true);
 
       if (this.stopRequested) {
         this.status = 'stopped';
@@ -2003,7 +2271,7 @@ export class RobotOrchestrator {
       return { preflightOk };
     } catch (err) {
       this.status = 'error';
-      const errMsg = err instanceof Error ? err.message : 'Échec';
+      const errMsg = (err instanceof Error ? err.message : 'Échec').slice(0, 220);
       this.addLog(`Erreur critique Robot Extracteur : ${errMsg}`);
       const diag = diagnosePreflightFailure({ errorMessage: errMsg });
       await this.notifyUser({
@@ -2015,6 +2283,8 @@ export class RobotOrchestrator {
       });
       return { preflightOk: false };
     } finally {
+      await closeFallbackBrowser();
+      this.db.checkpointWal();
       this.progressTracker.finish();
       this.activeRobot = 'idle';
       this.workersActive = 0;
@@ -2045,20 +2315,22 @@ export class RobotOrchestrator {
     this.errors = 0;
     this.playersSaved = 0;
     this.deadDetected = 0;
-    this.workersActive = 4;
+    this.workersActive = 12;
     this.currentUrl = '';
 
     void this.runHealthCheckLoop(onlyActive, totalTargets);
   }
 
   private async runHealthCheckLoop(onlyActive: boolean, totalTargets: number): Promise<void> {
-    const CHECK_BATCH = 4;
+    const CHECK_BATCH = 12;
     const DB_PAGE_SIZE = 500;
     this.workersActive = Math.min(CHECK_BATCH, totalTargets);
     this.progressTracker.start(totalTargets, 'liens');
     this.addLog(
       `Robot Vérificateur démarré sur ${totalTargets} lecteur(s) (parallèle x${this.workersActive}).`,
     );
+
+    let healthSyncPromise: Promise<void> = Promise.resolve();
 
     try {
       let lastId = 0;
@@ -2080,6 +2352,12 @@ export class RobotOrchestrator {
 
           const chunk = pageRows.slice(i, i + CHECK_BATCH);
           this.currentUrl = chunk[0]?.url_iframe || '';
+          const statusUpdates: Array<{
+            urlSource: string;
+            urlIframe: string;
+            statut: 'actif' | 'mort';
+            previousStatut: 'actif' | 'mort';
+          }> = [];
 
           await Promise.all(
             chunk.map(async (target, offset) => {
@@ -2095,11 +2373,12 @@ export class RobotOrchestrator {
 
               const result = await this.checkDeadLink(target.url_iframe, target.url_source);
               this.db.updateLecteurStatus(target.id, result.statut);
-              await this.db.syncLecteurStatusToSupabase(
-                target.url_source,
-                target.url_iframe,
-                result.statut,
-              );
+              statusUpdates.push({
+                urlSource: target.url_source,
+                urlIframe: target.url_iframe,
+                statut: result.statut,
+                previousStatut: target.statut,
+              });
               this.playersSaved += 1;
               this.progressTracker.update(this.playersSaved, totalTargets);
               if (result.statut === 'mort') {
@@ -2113,14 +2392,24 @@ export class RobotOrchestrator {
             }),
           );
 
-          await sleep(150);
+          if (statusUpdates.length > 0 && this.db.isSupabaseConfigured()) {
+            await healthSyncPromise;
+            healthSyncPromise = this.db
+              .syncLecteurStatusesBatchToSupabase(statusUpdates)
+              .catch(() => undefined);
+          }
+
+          await sleep(25);
         }
 
         processed += pageRows.length;
+        this.db.checkpointWal();
         if (pageRows.length < DB_PAGE_SIZE) {
           break;
         }
       }
+
+      await healthSyncPromise;
 
       if (!this.stopRequested) {
         this.status = 'completed';
@@ -2134,6 +2423,8 @@ export class RobotOrchestrator {
         `Erreur Robot Vérificateur : ${err instanceof Error ? err.message : 'Inconnue'}`,
       );
     } finally {
+      await healthSyncPromise.catch(() => undefined);
+      this.db.checkpointWal();
       this.progressTracker.finish();
       this.activeRobot = 'idle';
       this.workersActive = 0;

@@ -136,6 +136,9 @@ export class MovieStorage {
     this.db = new DatabaseSync(resolvedPath);
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA wal_autocheckpoint = 500;');
 
     const rawUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
     const rawKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -228,14 +231,18 @@ export class MovieStorage {
     const defaultEnabled = process.env.AUTO_PILOT_ENABLED === 'false' ? 0 : 1;
     const rawInterval = Number(process.env.AUTO_PILOT_INTERVAL_MINUTES || 360);
     const defaultInterval = Number.isFinite(rawInterval) && rawInterval >= 5 ? Math.round(rawInterval) : 360;
-    const defaultEngine = process.env.RENDER ? 'http' : 'playwright';
+    const isRender = Boolean(process.env.RENDER);
+    const defaultEngine = isRender ? 'http' : 'playwright';
+    const defaultConcurrency = isRender ? 6 : 3;
+    const defaultDelayMin = isRender ? 0.15 : 2;
+    const defaultDelayMax = isRender ? 0.5 : 4;
     this.db
       .prepare(
         `INSERT OR IGNORE INTO autopilot_config (
-          id, enabled, interval_minutes, run_health_check, engine_mode, delay_min_sec, delay_max_sec
-        ) VALUES (1, ?, ?, 1, ?, 2, 4)`,
+          id, enabled, interval_minutes, run_health_check, engine_mode, concurrency, delay_min_sec, delay_max_sec
+        ) VALUES (1, ?, ?, 1, ?, ?, ?, ?)`,
       )
-      .run(defaultEnabled, defaultInterval, defaultEngine);
+      .run(defaultEnabled, defaultInterval, defaultEngine, defaultConcurrency, defaultDelayMin, defaultDelayMax);
   }
 
   private runMigrationsAndNormalizeExisting(): void {
@@ -346,6 +353,21 @@ export class MovieStorage {
       .get() as { total: number; real_count: number | null };
     if (Number(counts.real_count || 0) === 0 && Number(counts.total) > 0 && Number(counts.total) < 5) {
       this.seedDemoData();
+    }
+
+    if (process.env.RENDER) {
+      this.db
+        .prepare(
+          `UPDATE autopilot_config
+           SET engine_mode = 'http', concurrency = 6, delay_min_sec = 0.15, delay_max_sec = 0.5
+           WHERE id = 1
+             AND engine_mode = 'playwright'
+             AND concurrency = 3
+             AND delay_min_sec = 2
+             AND delay_max_sec = 4
+             AND last_run_at IS NULL`,
+        )
+        .run();
     }
   }
 
@@ -489,17 +511,24 @@ export class MovieStorage {
     `);
 
     let count = 0;
-    for (const item of ordered) {
-      stmt.run(
-        filmId,
-        item.nom_serveur,
-        item.fournisseur,
-        item.langue,
-        item.url_iframe,
-        item.statut,
-        now,
-      );
-      count += 1;
+    this.db.exec('BEGIN');
+    try {
+      for (const item of ordered) {
+        stmt.run(
+          filmId,
+          item.nom_serveur,
+          item.fournisseur,
+          item.langue,
+          item.url_iframe,
+          item.statut,
+          now,
+        );
+        count += 1;
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
     return count;
   }
@@ -1126,6 +1155,261 @@ export class MovieStorage {
     }
   }
 
+  checkpointWal(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+    } catch {
+      // Non-bloquant
+    }
+  }
+
+  async syncLecteurStatusesBatchToSupabase(
+    updates: Array<{
+      urlSource: string;
+      urlIframe: string;
+      statut: 'actif' | 'mort';
+      previousStatut?: 'actif' | 'mort';
+    }>,
+  ): Promise<void> {
+    if (!this.supabaseUrl || !this.supabaseKey || updates.length === 0) return;
+    try {
+      const nowIso = new Date().toISOString();
+      const changed = updates.filter(
+        (u) => u.previousStatut === undefined || u.previousStatut !== u.statut,
+      );
+      const unchanged = updates.filter(
+        (u) => u.previousStatut !== undefined && u.previousStatut === u.statut,
+      );
+
+      if (changed.length > 0) {
+        const uniqueSources = Array.from(new Set(changed.map((u) => u.urlSource).filter(Boolean)));
+        if (uniqueSources.length > 0) {
+          const inList = uniqueSources.map((u) => `"${u.replace(/"/g, '\\"')}"`).join(',');
+          const lookupResp = await fetch(
+            `${this.supabaseUrl}/rest/v1/films?url_source=in.(${encodeURIComponent(inList)})&select=id,url_source`,
+            { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
+          );
+          if (lookupResp.ok) {
+            const rows = (await lookupResp.json().catch(() => [])) as Array<{
+              id: number;
+              url_source: string;
+            }>;
+            const idByUrl = new Map<string, number>();
+            for (const r of rows) {
+              idByUrl.set(r.url_source, r.id);
+            }
+
+            await Promise.all(
+              changed.map(async (u) => {
+                const remoteFilmId = idByUrl.get(u.urlSource);
+                if (!remoteFilmId) return;
+                await fetch(
+                  `${this.supabaseUrl}/rest/v1/lecteurs?film_id=eq.${remoteFilmId}&url_iframe=eq.${encodeURIComponent(
+                    u.urlIframe,
+                  )}`,
+                  {
+                    method: 'PATCH',
+                    headers: this.supabaseHeaders(),
+                    body: JSON.stringify({
+                      statut: u.statut,
+                      date_verification: nowIso,
+                    }),
+                    signal: AbortSignal.timeout(15000),
+                  },
+                ).catch(() => undefined);
+              }),
+            );
+          }
+        }
+      }
+
+      if (unchanged.length > 0) {
+        for (const statusGroup of ['actif', 'mort'] as const) {
+          const groupUrls = Array.from(
+            new Set(
+              unchanged
+                .filter((u) => u.statut === statusGroup && u.urlIframe)
+                .map((u) => u.urlIframe),
+            ),
+          );
+          if (groupUrls.length === 0) continue;
+
+          for (let i = 0; i < groupUrls.length; i += 12) {
+            const slice = groupUrls.slice(i, i + 12);
+            const inList = slice.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
+            await fetch(
+              `${this.supabaseUrl}/rest/v1/lecteurs?url_iframe=in.(${encodeURIComponent(inList)})&statut=eq.${statusGroup}`,
+              {
+                method: 'PATCH',
+                headers: this.supabaseHeaders(),
+                body: JSON.stringify({ date_verification: nowIso }),
+                signal: AbortSignal.timeout(15000),
+              },
+            ).catch(() => undefined);
+          }
+        }
+      }
+    } catch {
+      // Non-bloquant
+    }
+  }
+
+  async syncFilmsBatchToSupabase(
+    items: Array<{
+      rawTitre: string;
+      tmdbId: string | null;
+      urlSource: string;
+      lastmod: string | null;
+      lecteurs: PlayerUpsertInput[];
+      metadata?: FilmUpsertMetadata;
+    }>,
+  ): Promise<{ filmsSynced: number; lecteursSynced: number; errors: string[] }> {
+    if (!this.supabaseUrl || !this.supabaseKey || items.length === 0) {
+      return { filmsSynced: 0, lecteursSynced: 0, errors: [] };
+    }
+
+    const upsertHeaders = this.supabaseHeaders('resolution=merge-duplicates,return=representation');
+    const upsertMinimalHeaders = this.supabaseHeaders('resolution=merge-duplicates,return=minimal');
+    const nowIso = new Date().toISOString();
+
+    const filmPayloads = items.map((item) => {
+      const norm = classifyAndNormalizeMedia({
+        rawTitle: item.rawTitre,
+        url: item.urlSource,
+        mediaHint: item.metadata?.media_type ?? null,
+        yearHint: item.metadata?.annee ?? null,
+      });
+      return {
+        media_type: item.metadata?.media_type ?? norm.media_type,
+        titre: norm.titre,
+        titre_serie:
+          item.metadata?.titre_serie !== undefined ? item.metadata.titre_serie : norm.titre_serie,
+        saison: item.metadata?.saison !== undefined ? item.metadata.saison : norm.saison,
+        episode: item.metadata?.episode !== undefined ? item.metadata.episode : norm.episode,
+        code_episode:
+          item.metadata?.code_episode !== undefined
+            ? item.metadata.code_episode
+            : norm.code_episode,
+        annee: item.metadata?.annee !== undefined ? item.metadata.annee : norm.annee,
+        slug: item.metadata?.slug || norm.slug,
+        cle_tri: item.metadata?.cle_tri || norm.cle_tri,
+        tmdb_id: item.tmdbId,
+        url_source: item.urlSource,
+        lastmod: item.lastmod,
+      };
+    });
+
+    try {
+      const filmResp = await fetch(`${this.supabaseUrl}/rest/v1/films?on_conflict=url_source`, {
+        method: 'POST',
+        headers: upsertHeaders,
+        body: JSON.stringify(filmPayloads),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      if (!filmResp.ok) {
+        const errBody = await filmResp.text().catch(() => '');
+        return {
+          filmsSynced: 0,
+          lecteursSynced: 0,
+          errors: [`Supabase films batch HTTP ${filmResp.status} ${errBody.slice(0, 140)}`.trim()],
+        };
+      }
+
+      const returnedFilms = (await filmResp.json().catch(() => [])) as Array<{
+        id: number;
+        url_source: string;
+      }>;
+      const remoteIdByUrl = new Map<string, number>();
+      for (const rf of returnedFilms) {
+        if (rf?.id && rf?.url_source) {
+          remoteIdByUrl.set(rf.url_source, rf.id);
+        }
+      }
+
+      const lectPayload: Array<{
+        film_id: number;
+        nom_serveur: string;
+        fournisseur: string;
+        langue: string;
+        url_iframe: string;
+        statut: 'actif' | 'mort';
+        date_verification: string;
+      }> = [];
+      const seenPair = new Set<string>();
+
+      for (const item of items) {
+        const remoteFilmId = remoteIdByUrl.get(item.urlSource);
+        if (!remoteFilmId || item.lecteurs.length === 0) continue;
+
+        const ordered = sortLecteursDeterministically(
+          item.lecteurs.map((l) => {
+            const np = normalizePlayerInfo({
+              rawServerLabel: l.nom_serveur,
+              urlIframe: l.url_iframe,
+            });
+            return {
+              nom_serveur: l.nom_serveur.includes(' · ') ? l.nom_serveur : np.nom_serveur,
+              fournisseur: l.fournisseur || np.fournisseur,
+              langue: l.langue !== 'Inconnue' ? normalizeLanguage(l.langue) : np.langue,
+              url_iframe: l.url_iframe,
+              statut: l.statut,
+            };
+          }),
+        );
+
+        for (const l of ordered) {
+          const pairKey = `${remoteFilmId}|${l.url_iframe}`;
+          if (seenPair.has(pairKey)) continue;
+          seenPair.add(pairKey);
+          lectPayload.push({
+            film_id: remoteFilmId,
+            nom_serveur: l.nom_serveur,
+            fournisseur: l.fournisseur,
+            langue: l.langue,
+            url_iframe: l.url_iframe,
+            statut: l.statut,
+            date_verification: nowIso,
+          });
+        }
+      }
+
+      let lecteursSynced = 0;
+      const errors: string[] = [];
+      const lectChunkSize = 500;
+      for (let i = 0; i < lectPayload.length; i += lectChunkSize) {
+        const slice = lectPayload.slice(i, i + lectChunkSize);
+        const lectResp = await fetch(
+          `${this.supabaseUrl}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`,
+          {
+            method: 'POST',
+            headers: upsertMinimalHeaders,
+            body: JSON.stringify(slice),
+            signal: AbortSignal.timeout(15000),
+          },
+        );
+        if (!lectResp.ok) {
+          const errBody = await lectResp.text().catch(() => '');
+          errors.push(`Supabase lecteurs batch HTTP ${lectResp.status} ${errBody.slice(0, 140)}`.trim());
+        } else {
+          lecteursSynced += slice.length;
+        }
+      }
+
+      return {
+        filmsSynced: remoteIdByUrl.size || items.length,
+        lecteursSynced,
+        errors,
+      };
+    } catch (err) {
+      return {
+        filmsSynced: 0,
+        lecteursSynced: 0,
+        errors: [err instanceof Error ? err.message : 'Erreur réseau Supabase batch'],
+      };
+    }
+  }
+
   async syncAllLocalToSupabase(): Promise<{
     filmsSynced: number;
     lecteursSynced: number;
@@ -1155,10 +1439,7 @@ export class MovieStorage {
 
     try {
       let lastId = 0;
-      const chunkSize = 50;
-      const selectLectStmt = this.db.prepare(
-        'SELECT nom_serveur, fournisseur, langue, url_iframe, statut FROM lecteurs WHERE film_id = ? ORDER BY id ASC',
-      );
+      const chunkSize = 100;
 
       while (true) {
         const batch = this.db
@@ -1172,22 +1453,37 @@ export class MovieStorage {
         }
         lastId = Number(batch[batch.length - 1].id);
 
-        for (const film of batch) {
-          const lecteurs = selectLectStmt.all(film.id) as unknown as Array<{
-            nom_serveur: string;
-            fournisseur: string;
-            langue: string;
-            url_iframe: string;
-            statut: 'actif' | 'mort';
-          }>;
+        const placeholders = batch.map(() => '?').join(', ');
+        const filmIds = batch.map((f) => f.id);
+        const batchLecteurs = this.db
+          .prepare(
+            `SELECT film_id, nom_serveur, fournisseur, langue, url_iframe, statut
+             FROM lecteurs WHERE film_id IN (${placeholders}) ORDER BY id ASC`,
+          )
+          .all(...filmIds) as unknown as Array<{
+          film_id: number;
+          nom_serveur: string;
+          fournisseur: string;
+          langue: string;
+          url_iframe: string;
+          statut: 'actif' | 'mort';
+        }>;
 
-          const res = await this.syncFilmToSupabase(
-            film.titre,
-            film.tmdb_id,
-            film.url_source,
-            film.lastmod,
-            lecteurs,
-            {
+        const lectByFilmId = new Map<number, PlayerUpsertInput[]>();
+        for (const l of batchLecteurs) {
+          const list = lectByFilmId.get(l.film_id);
+          if (list) list.push(l);
+          else lectByFilmId.set(l.film_id, [l]);
+        }
+
+        const res = await this.syncFilmsBatchToSupabase(
+          batch.map((film) => ({
+            rawTitre: film.titre,
+            tmdbId: film.tmdb_id,
+            urlSource: film.url_source,
+            lastmod: film.lastmod,
+            lecteurs: lectByFilmId.get(film.id) || [],
+            metadata: {
               media_type: film.media_type,
               titre_serie: film.titre_serie,
               saison: film.saison,
@@ -1197,16 +1493,17 @@ export class MovieStorage {
               slug: film.slug,
               cle_tri: film.cle_tri,
             },
-          );
-          if (res.synced) {
-            filmsSynced += 1;
-            lecteursSynced += res.savedLecteurs;
-          } else if (res.error) {
-            errors.push(`${film.titre}: ${res.error}`);
-          }
-          this.syncCurrent += 1;
-          this.syncTracker.update(this.syncCurrent, this.syncTotal);
+          })),
+        );
+
+        filmsSynced += res.filmsSynced;
+        lecteursSynced += res.lecteursSynced;
+        if (res.errors.length > 0) {
+          errors.push(...res.errors);
         }
+
+        this.syncCurrent += batch.length;
+        this.syncTracker.update(this.syncCurrent, this.syncTotal);
 
         if (batch.length < chunkSize) {
           break;
@@ -1953,7 +2250,9 @@ export class MovieStorage {
     };
 
     const rawConc = Number(row.concurrency);
-    const concurrency = Number.isFinite(rawConc) && rawConc >= 1 ? Math.min(4, Math.round(rawConc)) : 3;
+    const concurrency = Number.isFinite(rawConc) && rawConc >= 1 ? Math.min(8, Math.round(rawConc)) : 4;
+    const rawMin = Number(row.delay_min_sec);
+    const rawMax = Number(row.delay_max_sec);
 
     return {
       enabled: Boolean(row.enabled),
@@ -1961,8 +2260,8 @@ export class MovieStorage {
       run_health_check: Boolean(row.run_health_check),
       engine_mode: row.engine_mode === 'http' ? 'http' : 'playwright',
       concurrency,
-      delay_min_sec: Number(row.delay_min_sec) || 2,
-      delay_max_sec: Number(row.delay_max_sec) || 4,
+      delay_min_sec: Number.isFinite(rawMin) && rawMin >= 0 ? rawMin : 2,
+      delay_max_sec: Number.isFinite(rawMax) && rawMax >= 0 ? rawMax : 4,
       last_run_at: row.last_run_at || null,
       next_run_at: row.next_run_at || null,
     };
@@ -1989,15 +2288,15 @@ export class MovieStorage {
         : curr.engine_mode;
     const concurrency =
       partial.concurrency !== undefined
-        ? Math.max(1, Math.min(4, Math.round(Number(partial.concurrency) || 3)))
+        ? Math.max(1, Math.min(8, Math.round(Number(partial.concurrency) || 4)))
         : curr.concurrency;
     const delayMin =
       partial.delay_min_sec !== undefined
-        ? Math.max(0.5, Number(partial.delay_min_sec) || 2)
+        ? Math.max(0, Number.isFinite(Number(partial.delay_min_sec)) ? Number(partial.delay_min_sec) : 2)
         : curr.delay_min_sec;
     const delayMax =
       partial.delay_max_sec !== undefined
-        ? Math.max(delayMin, Number(partial.delay_max_sec) || 4)
+        ? Math.max(delayMin, Number.isFinite(Number(partial.delay_max_sec)) ? Number(partial.delay_max_sec) : 4)
         : Math.max(delayMin, curr.delay_max_sec);
     const lastRunAt = partial.last_run_at !== undefined ? partial.last_run_at : curr.last_run_at;
     const nextRunAt = partial.next_run_at !== undefined ? partial.next_run_at : curr.next_run_at;

@@ -8,6 +8,10 @@ import { RobotOrchestrator } from './src/server/robots.ts';
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+process.on('unhandledRejection', (reason) => {
+  console.error('[MediaIndex] Promesse non gérée interceptée :', reason);
+});
+
 async function startServer(): Promise<void> {
   const app = express();
   const storage = new MovieStorage();

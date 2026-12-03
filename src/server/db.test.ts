@@ -272,3 +272,137 @@ test('hydrateFromSupabase restores sitemap_meta and sitemap_entries when present
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('syncFilmsBatchToSupabase upserts multiple films and lecteurs in two bulk calls', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-batch-sync-'));
+  const dbPath = path.join(dir, 'batch-sync.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://mock-supabase.example.test';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+  let filmRequests = 0;
+  let lectRequests = 0;
+  let uploadedLecteursCount = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/rest/v1/films')) {
+      filmRequests += 1;
+      const body = JSON.parse(String(init?.body || '[]')) as Array<{ url_source: string }>;
+      return new Response(
+        JSON.stringify(body.map((item, idx) => ({ id: 500 + idx, url_source: item.url_source }))),
+        { status: 201 },
+      );
+    }
+    if (url.includes('/rest/v1/lecteurs')) {
+      lectRequests += 1;
+      const body = JSON.parse(String(init?.body || '[]')) as Array<unknown>;
+      uploadedLecteursCount += body.length;
+      return new Response('', { status: 201 });
+    }
+    return new Response('[]', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const storage = new MovieStorage(dbPath);
+    const res = await storage.syncFilmsBatchToSupabase([
+      {
+        rawTitre: 'Film Un (2025)',
+        tmdbId: '111',
+        urlSource: 'https://source.example.test/film/film-un/',
+        lastmod: null,
+        lecteurs: [
+          { nom_serveur: 'Serveur 1 · Vidzy', langue: 'VF', url_iframe: 'https://cdn.example.test/1', statut: 'actif' },
+        ],
+      },
+      {
+        rawTitre: 'Film Deux (2025)',
+        tmdbId: '222',
+        urlSource: 'https://source.example.test/film/film-deux/',
+        lastmod: null,
+        lecteurs: [
+          { nom_serveur: 'Serveur 1 · MOON', langue: 'VOSTFR', url_iframe: 'https://cdn.example.test/2', statut: 'actif' },
+          { nom_serveur: 'Serveur 2 · Vidmoly', langue: 'VF', url_iframe: 'https://cdn.example.test/3', statut: 'actif' },
+        ],
+      },
+    ]);
+
+    assert.equal(res.errors.length, 0);
+    assert.equal(res.filmsSynced, 2);
+    assert.equal(res.lecteursSynced, 3);
+    assert.equal(filmRequests, 1);
+    assert.equal(lectRequests, 1);
+    assert.equal(uploadedLecteursCount, 3);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('syncLecteurStatusesBatchToSupabase bulk-patches unchanged statuses and updates changed statuses', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-health-sync-'));
+  const dbPath = path.join(dir, 'health-sync.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://mock-supabase.example.test';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+  const requests: Array<{ url: string; method: string }> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requests.push({ url, method: init?.method || 'GET' });
+    if (url.includes('/rest/v1/films')) {
+      return new Response(
+        JSON.stringify([{ id: 77, url_source: 'https://source.example.test/film/a/' }]),
+        { status: 200 },
+      );
+    }
+    return new Response('', { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    const storage = new MovieStorage(dbPath);
+    await storage.syncLecteurStatusesBatchToSupabase([
+      {
+        urlSource: 'https://source.example.test/film/a/',
+        urlIframe: 'https://cdn.example.test/dead-now',
+        statut: 'mort',
+        previousStatut: 'actif',
+      },
+      {
+        urlSource: 'https://source.example.test/film/b/',
+        urlIframe: 'https://cdn.example.test/still-ok-1',
+        statut: 'actif',
+        previousStatut: 'actif',
+      },
+      {
+        urlSource: 'https://source.example.test/film/c/',
+        urlIframe: 'https://cdn.example.test/still-ok-2',
+        statut: 'actif',
+        previousStatut: 'actif',
+      },
+    ]);
+
+    const patchCalls = requests.filter((r) => r.method === 'PATCH');
+    assert.equal(patchCalls.length, 2);
+    assert.ok(patchCalls.some((r) => r.url.includes('film_id=eq.77')));
+    assert.ok(patchCalls.some((r) => r.url.includes('url_iframe=in.') && r.url.includes('statut=eq.actif')));
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

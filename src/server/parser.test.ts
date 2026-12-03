@@ -440,11 +440,12 @@ test('diagnosePreflightFailure maps HTTP 403, 0 players, timeouts, and Supabase 
   assert.equal(net.code, 'TIMEOUT_OR_NETWORK');
 });
 
-test('normalizeWorkerConcurrency caps playwright to 2 tabs and http to 1..4 workers', () => {
-  assert.equal(normalizeWorkerConcurrency(undefined, 'http'), 3);
-  assert.equal(normalizeWorkerConcurrency(0, 'http'), 3);
+test('normalizeWorkerConcurrency caps playwright to 2 tabs and http to 1..8 workers', () => {
+  assert.equal(normalizeWorkerConcurrency(undefined, 'http'), 4);
+  assert.equal(normalizeWorkerConcurrency(0, 'http'), 4);
   assert.equal(normalizeWorkerConcurrency(4, 'http'), 4);
-  assert.equal(normalizeWorkerConcurrency(10, 'http'), 4);
+  assert.equal(normalizeWorkerConcurrency(6, 'http'), 6);
+  assert.equal(normalizeWorkerConcurrency(12, 'http'), 8);
   assert.equal(normalizeWorkerConcurrency(1, 'http'), 1);
 
   assert.equal(normalizeWorkerConcurrency(undefined, 'playwright'), 2);
