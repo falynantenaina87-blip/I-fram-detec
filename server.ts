@@ -170,6 +170,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/robots/scrape/start', (req: Request, res: Response) => {
     const engineMode = req.body?.engineMode === 'http' ? 'http' : 'playwright';
+    const concurrency = Number(req.body?.concurrency);
     const verifyDeadLinks = req.body?.verifyDeadLinks !== false;
     const forceRescan = Boolean(req.body?.forceRescan);
     const delayMinSec = Number(req.body?.delayMinSec ?? 2);
@@ -178,6 +179,7 @@ async function startServer(): Promise<void> {
     try {
       orchestrator.startBatchScrape({
         engineMode,
+        concurrency: Number.isFinite(concurrency) ? concurrency : undefined,
         verifyDeadLinks,
         forceRescan,
         delayMinSec: Number.isFinite(delayMinSec) ? delayMinSec : 2,
@@ -232,6 +234,7 @@ async function startServer(): Promise<void> {
         body.engine_mode === 'http' || body.engine_mode === 'playwright'
           ? body.engine_mode
           : undefined,
+      concurrency: typeof body.concurrency === 'number' ? body.concurrency : undefined,
       delay_min_sec: typeof body.delay_min_sec === 'number' ? body.delay_min_sec : undefined,
       delay_max_sec: typeof body.delay_max_sec === 'number' ? body.delay_max_sec : undefined,
     });

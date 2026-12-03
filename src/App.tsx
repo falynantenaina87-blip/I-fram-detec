@@ -44,6 +44,8 @@ const INITIAL_ROBOT_STATUS: RobotStatusSnapshot = {
   errors: 0,
   playersSaved: 0,
   deadDetected: 0,
+  workersActive: 0,
+  workersConfigured: 3,
   currentUrl: '',
   sitemapSummary: {
     subSitemapsCount: 0,
@@ -57,6 +59,7 @@ const INITIAL_ROBOT_STATUS: RobotStatusSnapshot = {
     intervalMinutes: 360,
     runHealthCheck: true,
     engineMode: 'playwright',
+    concurrency: 3,
     delayMinSec: 2,
     delayMaxSec: 4,
     lastRunAt: null,
@@ -84,6 +87,7 @@ export default function App() {
   const [statut, setStatut] = useState('Tous');
 
   const [engineMode, setEngineMode] = useState<'playwright' | 'http'>('playwright');
+  const [concurrency, setConcurrency] = useState(3);
   const [verifyDeadLinks, setVerifyDeadLinks] = useState(true);
   const [forceRescan, setForceRescan] = useState(false);
   const [delayMinSec, setDelayMinSec] = useState(2);
@@ -97,6 +101,7 @@ export default function App() {
   const [supabaseSyncFeedback, setSupabaseSyncFeedback] = useState<string | null>(null);
 
   const lastSeenNotifIdRef = useRef<number | null>(null);
+  const hydratedSettingsRef = useRef(false);
 
   const checkSupabaseStatus = useCallback(async (): Promise<SupabaseStatusSnapshot> => {
     setSupabaseChecking(true);
@@ -158,7 +163,13 @@ export default function App() {
         setConfig((await cfgRes.json()) as RuntimeConfigStatus);
       }
       if (robotRes.ok) {
-        setRobotStatus((await robotRes.json()) as RobotStatusSnapshot);
+        const snap = (await robotRes.json()) as RobotStatusSnapshot;
+        setRobotStatus(snap);
+        if (!hydratedSettingsRef.current) {
+          hydratedSettingsRef.current = true;
+          setEngineMode(snap.autopilot.engineMode);
+          setConcurrency(snap.autopilot.concurrency);
+        }
       }
       if (notifRes.ok) {
         const notifData = (await notifRes.json()) as { notifications?: RobotNotificationItem[] };
@@ -186,6 +197,19 @@ export default function App() {
           }
           lastSeenNotifIdRef.current = newest.id;
         }
+      }
+    } catch {
+      // Ignore transient polling hiccup
+    }
+  }, []);
+
+  const fetchStatsOnly = useCallback(async () => {
+    try {
+      const res = await fetch('/api/stats');
+      if (res.ok) {
+        const data = (await res.json()) as { stats: CatalogStats; languages: string[] };
+        setStats(data.stats);
+        setLanguages(data.languages);
       }
     } catch {
       // Ignore transient polling hiccup
@@ -221,24 +245,36 @@ export default function App() {
     void fetchCatalog();
   }, [fetchCatalog]);
 
-  // Polling temps réel tant qu'un robot ou le cycle autonome est actif
+  // Polling temps réel léger pendant exécution (évite de re-télécharger tout le catalogue chaque seconde)
+  const prevRunningRef = useRef(false);
   useEffect(() => {
     const active =
       robotStatus.status === 'running' ||
       robotStatus.status === 'paused' ||
       robotStatus.autopilot.runningCycle;
     if (!active) {
+      if (prevRunningRef.current) {
+        prevRunningRef.current = false;
+        void fetchCatalog();
+      }
       return;
     }
+    prevRunningRef.current = true;
     const timer = window.setInterval(() => {
       void fetchConfigAndRobotStatus();
-      void fetchCatalog();
+      if (activeTab === 'catalog') {
+        void fetchCatalog();
+      } else {
+        void fetchStatsOnly();
+      }
     }, 1200);
     return () => window.clearInterval(timer);
   }, [
     robotStatus.status,
     robotStatus.autopilot.runningCycle,
+    activeTab,
     fetchConfigAndRobotStatus,
+    fetchStatsOnly,
     fetchCatalog,
   ]);
 
@@ -277,6 +313,7 @@ export default function App() {
   const handleStartBatch = async () => {
     const res = await postAction('/api/robots/scrape/start', {
       engineMode,
+      concurrency,
       verifyDeadLinks,
       forceRescan,
       delayMinSec,
@@ -285,9 +322,27 @@ export default function App() {
     if (res) {
       setBanner({
         kind: 'info',
-        message: 'Test initial automatique + extraction démarrés.',
+        message: 'Test initial automatique + extraction parallèle démarrés.',
       });
     }
+  };
+
+  const handleEngineModeChange = (mode: 'playwright' | 'http') => {
+    setEngineMode(mode);
+    void fetch('/api/robots/autopilot/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine_mode: mode }),
+    }).then(() => fetchConfigAndRobotStatus());
+  };
+
+  const handleConcurrencyChange = (workers: number) => {
+    setConcurrency(workers);
+    void fetch('/api/robots/autopilot/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ concurrency: workers }),
+    }).then(() => fetchConfigAndRobotStatus());
   };
 
   const handlePauseBatch = async () => {
@@ -314,6 +369,7 @@ export default function App() {
     interval_minutes?: number;
     run_health_check?: boolean;
     engine_mode?: 'playwright' | 'http';
+    concurrency?: number;
     delay_min_sec?: number;
     delay_max_sec?: number;
   }) => {
@@ -458,7 +514,9 @@ export default function App() {
               void checkSupabaseStatus();
             }}
             engineMode={engineMode}
-            onEngineModeChange={setEngineMode}
+            onEngineModeChange={handleEngineModeChange}
+            concurrency={concurrency}
+            onConcurrencyChange={handleConcurrencyChange}
             verifyDeadLinks={verifyDeadLinks}
             onVerifyDeadLinksChange={setVerifyDeadLinks}
             forceRescan={forceRescan}

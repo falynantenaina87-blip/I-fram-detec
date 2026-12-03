@@ -13,12 +13,14 @@ import {
   diagnosePreflightFailure,
   evaluateDeadLinkResponse,
   extractIframeFromPayload,
+  extractMadaraChapterSources,
   extractResolveParamsFromUrl,
   isContainerIframeUrl,
   isIgnoredIframeUrl,
   normalizeBaseUrl,
   normalizeLanguage,
   normalizePlayerInfo,
+  normalizeWorkerConcurrency,
   parseCookiesForOrigin,
   parseMovieSitemap,
   parseSitemapIndex,
@@ -47,6 +49,7 @@ export interface RobotRuntimeConfig {
 
 export interface BatchScrapeOptions {
   engineMode: 'playwright' | 'http';
+  concurrency?: number;
   verifyDeadLinks: boolean;
   forceRescan: boolean;
   delayMinSec: number;
@@ -71,6 +74,7 @@ export interface AutopilotStatusSnapshot {
   intervalMinutes: number;
   runHealthCheck: boolean;
   engineMode: 'playwright' | 'http';
+  concurrency: number;
   delayMinSec: number;
   delayMaxSec: number;
   lastRunAt: string | null;
@@ -87,6 +91,8 @@ export interface RobotStatusSnapshot {
   errors: number;
   playersSaved: number;
   deadDetected: number;
+  workersActive: number;
+  workersConfigured: number;
   currentUrl: string;
   sitemapSummary: {
     subSitemapsCount: number;
@@ -170,6 +176,8 @@ export class RobotOrchestrator {
   private errors = 0;
   private playersSaved = 0;
   private deadDetected = 0;
+  private workersActive = 0;
+  private workersConfigured = 3;
   private currentUrl = '';
   private subSitemapsCount = 0;
   private lastDiscoveredAt: string | null = null;
@@ -293,9 +301,14 @@ export class RobotOrchestrator {
   }
 
   getStatusSnapshot(): RobotStatusSnapshot {
-    const pendingUpdateCount = this.discoveredEntries.filter((entry) =>
-      this.db.needsUpdate(entry.url, entry.lastmod),
-    ).length;
+    const knownLastmod = this.db.getUrlLastmodMap();
+    let pendingUpdateCount = 0;
+    for (const entry of this.discoveredEntries) {
+      const storedLastmod = knownLastmod.get(entry.url);
+      if (storedLastmod === undefined || (entry.lastmod && storedLastmod !== entry.lastmod)) {
+        pendingUpdateCount += 1;
+      }
+    }
     const autoCfg = this.db.getAutopilotConfig();
     const unreadNotificationsCount = this.db
       .listNotifications(50)
@@ -310,6 +323,8 @@ export class RobotOrchestrator {
       errors: this.errors,
       playersSaved: this.playersSaved,
       deadDetected: this.deadDetected,
+      workersActive: this.workersActive,
+      workersConfigured: autoCfg.concurrency,
       currentUrl: this.currentUrl,
       sitemapSummary: {
         subSitemapsCount: this.subSitemapsCount,
@@ -323,6 +338,7 @@ export class RobotOrchestrator {
         intervalMinutes: autoCfg.interval_minutes,
         runHealthCheck: autoCfg.run_health_check,
         engineMode: autoCfg.engine_mode,
+        concurrency: autoCfg.concurrency,
         delayMinSec: autoCfg.delay_min_sec,
         delayMaxSec: autoCfg.delay_max_sec,
         lastRunAt: autoCfg.last_run_at,
@@ -403,8 +419,8 @@ export class RobotOrchestrator {
     this.total = 0;
     this.errors = 0;
     const candidateSitemaps = [
-      `${baseUrl}/sitemap.xml`,
       `${baseUrl}/sitemap_index.xml`,
+      `${baseUrl}/sitemap.xml`,
       `${baseUrl}/wp-sitemap.xml`,
     ];
     this.currentUrl = candidateSitemaps[0];
@@ -442,16 +458,40 @@ export class RobotOrchestrator {
 
       if (!matchedEntrypoint) {
         throw new Error(
-          lastHttpError || 'Aucun sitemap XML valide trouvé (/sitemap.xml, /sitemap_index.xml ou /wp-sitemap.xml).',
+          lastHttpError || 'Aucun sitemap XML valide trouvé (/sitemap_index.xml, /sitemap.xml ou /wp-sitemap.xml).',
         );
       }
 
       this.addLog(`Sitemap détecté : ${matchedEntrypoint}`);
-      this.subSitemapsCount = subSitemaps.length > 0 ? subSitemaps.length : 1;
-      this.total = subSitemaps.length > 0 ? subSitemaps.length : 1;
 
       const rawEntries: SitemapEntry[] = [];
       const seenUrls = new Set<string>();
+
+      // Si /sitemap_index.xml est utilisé, fusionner aussi /sitemap.xml (flux des derniers épisodes ajoutés)
+      if (matchedEntrypoint === `${baseUrl}/sitemap_index.xml`) {
+        try {
+          const recentUrl = validatePublicHttpUrl(`${baseUrl}/sitemap.xml`, sourceHost);
+          const recentResp = await fetch(recentUrl, { headers: this.buildHeaders(baseUrl) });
+          if (recentResp.ok) {
+            const recentXml = await recentResp.text();
+            const recentParsed = parseMovieSitemap(recentXml);
+            for (const entry of recentParsed) {
+              if (!seenUrls.has(entry.url)) {
+                seenUrls.add(entry.url);
+                rawEntries.push(entry);
+              }
+            }
+            if (recentParsed.length > 0) {
+              this.addLog(`  ↳ Flux récent (/sitemap.xml) : ${recentParsed.length} fiche(s) récente(s)`);
+            }
+          }
+        } catch {
+          // Optionnel : ne bloque pas si /sitemap.xml absent
+        }
+      }
+
+      this.subSitemapsCount = subSitemaps.length > 0 ? subSitemaps.length : 1;
+      this.total = subSitemaps.length > 0 ? subSitemaps.length : 1;
 
       for (const entry of directEntries) {
         if (!seenUrls.has(entry.url)) {
@@ -466,37 +506,58 @@ export class RobotOrchestrator {
       }
 
       if (subSitemaps.length > 0) {
-        this.addLog(`Sous-sitemaps médias détectés : ${subSitemaps.length}`);
-        for (let i = 0; i < subSitemaps.length; i += 1) {
-          const smUrl = validatePublicHttpUrl(subSitemaps[i], sourceHost);
-          this.current = i + 1;
-          this.currentUrl = smUrl;
-          try {
-            const smResp = await fetch(smUrl, { headers: this.buildHeaders(baseUrl) });
-            if (!smResp.ok) {
+        const BATCH_SIZE = 6;
+        this.workersActive = Math.min(BATCH_SIZE, subSitemaps.length);
+        this.addLog(
+          `Sous-sitemaps médias détectés : ${subSitemaps.length} (renfort parallèle x${this.workersActive})`,
+        );
+        for (let i = 0; i < subSitemaps.length; i += BATCH_SIZE) {
+          const batch = subSitemaps.slice(i, i + BATCH_SIZE);
+          const batchResults = await Promise.all(
+            batch.map(async (rawSmUrl) => {
+              const smUrl = validatePublicHttpUrl(rawSmUrl, sourceHost);
+              try {
+                const smResp = await fetch(smUrl, { headers: this.buildHeaders(baseUrl) });
+                if (!smResp.ok) {
+                  return { smUrl, parsed: null as SitemapEntry[] | null, errMsg: `HTTP ${smResp.status}` };
+                }
+                const smXml = await smResp.text();
+                return { smUrl, parsed: parseMovieSitemap(smXml), errMsg: null as string | null };
+              } catch (err) {
+                return {
+                  smUrl,
+                  parsed: null as SitemapEntry[] | null,
+                  errMsg: err instanceof Error ? err.message : 'Inconnue',
+                };
+              }
+            }),
+          );
+
+          for (let j = 0; j < batchResults.length; j += 1) {
+            const res = batchResults[j];
+            this.current = i + j + 1;
+            this.currentUrl = res.smUrl;
+            if (!res.parsed) {
               this.errors += 1;
-              this.addLog(`Erreur HTTP ${smResp.status} sur ${smUrl}`);
+              this.addLog(`  ↳ Erreur ${res.errMsg} sur ${res.smUrl}`);
               continue;
             }
-            const smXml = await smResp.text();
-            const parsed = parseMovieSitemap(smXml);
             let localCount = 0;
-            for (const entry of parsed) {
+            for (const entry of res.parsed) {
               if (!seenUrls.has(entry.url)) {
                 seenUrls.add(entry.url);
                 rawEntries.push(entry);
                 localCount += 1;
               }
             }
-            this.addLog(`  ↳ ${smUrl} : ${localCount} fiches trouvées`);
-          } catch (err) {
-            this.errors += 1;
-            this.addLog(`  ↳ Erreur ${smUrl} : ${err instanceof Error ? err.message : 'Inconnue'}`);
+            if (i + j < 10 || i + j === subSitemaps.length - 1 || (i + j + 1) % 20 === 0) {
+              this.addLog(`  ↳ [${i + j + 1}/${subSitemaps.length}] ${res.smUrl} : ${localCount} fiches`);
+            }
           }
         }
       }
 
-      // Si des URLs d'épisodes existent (/anime/nom/ep/), ignorer la fiche vitrine (/anime/nom/) sans épisode
+      // Si des URLs d'épisodes existent (/anime/nom/ep/), ignorer les fiches vitrines (/anime/nom/) sans épisode
       const allNormalizedPaths = rawEntries.map((e) => {
         try {
           return new URL(e.url).pathname.replace(/\/+$/, '');
@@ -505,10 +566,14 @@ export class RobotOrchestrator {
         }
       });
       const parentPrefixSet = new Set<string>();
+      let hasEpisodeLevelAnimeUrls = false;
       for (const p of allNormalizedPaths) {
         const parts = p.split('/').filter(Boolean);
         if (parts.length >= 3) {
           parentPrefixSet.add(`/${parts.slice(0, 2).join('/')}`);
+          if (parts[0] === 'anime' || parts[0] === 'animes') {
+            hasEpisodeLevelAnimeUrls = true;
+          }
         }
       }
 
@@ -518,19 +583,26 @@ export class RobotOrchestrator {
         if (parts.length === 2 && parentPrefixSet.has(p)) {
           return false;
         }
+        if (hasEpisodeLevelAnimeUrls && parts.length === 2 && (parts[0] === 'anime' || parts[0] === 'animes')) {
+          return false;
+        }
         return true;
       });
 
-      this.discoveredEntries = allEntries;
+      this.discoveredEntries = allEntries.sort((a, b) =>
+        a.url.localeCompare(b.url, 'fr', { numeric: true }),
+      );
       this.lastDiscoveredAt = new Date().toISOString();
       this.status = 'completed';
       this.activeRobot = 'idle';
+      this.workersActive = 0;
       this.currentUrl = '';
       this.addLog(`Découverte terminée : ${allEntries.length} fiches (films/séries/animés) recensées.`);
       return this.getStatusSnapshot().sitemapSummary;
     } catch (err) {
       this.status = 'error';
       this.activeRobot = 'idle';
+      this.workersActive = 0;
       this.addLog(`Erreur Robot Sitemap : ${err instanceof Error ? err.message : 'Échec inconnu'}`);
       throw err;
     }
@@ -601,7 +673,27 @@ export class RobotOrchestrator {
 
     const lecteursMap = new Map<string, PlayerUpsertInput & { detail: string }>();
 
-    // Iframes déjà présentes dans le DOM statique
+    // 1. Sources Madara embarquées directement dans le script HTML (thisChapterSources)
+    for (const srcItem of extractMadaraChapterSources(html)) {
+      if (!lecteursMap.has(srcItem.iframeUrl)) {
+        const playerInfo = normalizePlayerInfo({
+          rawServerLabel: srcItem.serverLabel,
+          rawItemLabel: srcItem.itemLabel,
+          urlIframe: srcItem.iframeUrl,
+          fallbackLang: episodeLang,
+        });
+        lecteursMap.set(srcItem.iframeUrl, {
+          nom_serveur: playerInfo.nom_serveur,
+          fournisseur: playerInfo.fournisseur,
+          langue: playerInfo.langue,
+          url_iframe: srcItem.iframeUrl,
+          statut: 'actif',
+          detail: 'Madara thisChapterSources',
+        });
+      }
+    }
+
+    // 2. Iframes déjà présentes dans le DOM statique
     $('iframe').each((_, el) => {
       const rawSrc = ($(el).attr('src') || $(el).attr('data-src') || '').trim();
       if (!rawSrc || rawSrc.startsWith('about:')) return;
@@ -681,12 +773,14 @@ export class RobotOrchestrator {
     }
 
     const lecteurs = sortLecteursDeterministically(Array.from(lecteursMap.values()));
-    if (verifyDeadLinks) {
-      for (const l of lecteurs) {
-        const res = await this.checkDeadLink(l.url_iframe, movieUrl);
-        l.statut = res.statut;
-        l.detail = res.detail;
-      }
+    if (verifyDeadLinks && lecteurs.length > 0) {
+      await Promise.all(
+        lecteurs.map(async (l) => {
+          const res = await this.checkDeadLink(l.url_iframe, movieUrl);
+          l.statut = res.statut;
+          l.detail = res.detail;
+        }),
+      );
     }
 
     return {
@@ -917,13 +1011,8 @@ export class RobotOrchestrator {
           urlIframe: capturedUrl,
           fallbackLang: episodeLang,
         });
-        let statut: 'actif' | 'mort' = networkDeadUrls.has(capturedUrl) ? 'mort' : 'actif';
-        let detail = statut === 'mort' ? 'HTTP 404/410 réseau' : 'OK';
-        if (statut === 'actif' && verifyDeadLinks) {
-          const res = await this.checkDeadLink(capturedUrl, movieUrl);
-          statut = res.statut;
-          detail = res.detail;
-        }
+        const statut: 'actif' | 'mort' = networkDeadUrls.has(capturedUrl) ? 'mort' : 'actif';
+        const detail = statut === 'mort' ? 'HTTP 404/410 réseau' : 'OK';
         lecteursMap.set(capturedUrl, {
           nom_serveur: playerInfo.nom_serveur,
           fournisseur: playerInfo.fournisseur,
@@ -970,12 +1059,21 @@ export class RobotOrchestrator {
       };
 
       // ---------------------------------------------------------------------
+      // STRATÉGIE A0 : Madara JSON embarqué (`var thisChapterSources = {...}`)
+      // ---------------------------------------------------------------------
+      const pageHtmlContent = await page.content().catch(() => '');
+      const embeddedChapterSources = extractMadaraChapterSources(pageHtmlContent);
+      for (const srcItem of embeddedChapterSources) {
+        await registerCapturedUrl(srcItem.iframeUrl, srcItem.serverLabel, srcItem.itemLabel);
+      }
+
+      // ---------------------------------------------------------------------
       // STRATÉGIE A : Sélecteur Madara <select class="selectpicker host-select">
       // ---------------------------------------------------------------------
       const hostSelect = page.locator('select.host-select, select.selectpicker.host-select').first();
       const hasHostSelect = (await hostSelect.count()) > 0;
 
-      if (hasHostSelect) {
+      if (hasHostSelect && embeddedChapterSources.length === 0) {
         const hostOptions = await hostSelect
           .evaluate((el) => {
             const sel = el as HTMLSelectElement;
@@ -1170,6 +1268,18 @@ export class RobotOrchestrator {
         await registerCapturedUrl(resolveExtra, 'API Resolve');
       }
 
+      const finalLecteurs = Array.from(lecteursMap.values());
+      if (verifyDeadLinks && finalLecteurs.length > 0) {
+        await Promise.all(
+          finalLecteurs.map(async (l) => {
+            if (l.statut !== 'actif') return;
+            const res = await this.checkDeadLink(l.url_iframe, movieUrl);
+            l.statut = res.statut;
+            l.detail = res.detail;
+          }),
+        );
+      }
+
       return {
         mediaType: norm.media_type,
         titre: norm.titre,
@@ -1181,7 +1291,7 @@ export class RobotOrchestrator {
         slug: norm.slug,
         cleTri: norm.cle_tri,
         tmdbId,
-        lecteurs: sortLecteursDeterministically(Array.from(lecteursMap.values())),
+        lecteurs: sortLecteursDeterministically(finalLecteurs),
       };
     } finally {
       context.off('page', closePopup);
@@ -1344,6 +1454,10 @@ export class RobotOrchestrator {
     const entries = [...this.discoveredEntries];
     const usePlaywright =
       options.engineMode === 'playwright' && Boolean(detectChromiumExecutable());
+    const workerCount = normalizeWorkerConcurrency(
+      options.concurrency ?? this.db.getAutopilotConfig().concurrency,
+      usePlaywright ? 'playwright' : 'http',
+    );
     const runPreflight = options.autoPreflight !== false;
 
     this.activeRobot = 'extractor';
@@ -1356,82 +1470,130 @@ export class RobotOrchestrator {
     this.errors = 0;
     this.playersSaved = 0;
     this.deadDetected = 0;
+    this.workersConfigured = workerCount;
+    this.workersActive = 1;
     this.currentUrl = '';
 
+    const knownLastmod = this.db.getUrlLastmodMap();
+    const pendingEntries: SitemapEntry[] = [];
+    for (const entry of entries) {
+      if (options.forceRescan) {
+        pendingEntries.push(entry);
+        continue;
+      }
+      const storedLastmod = knownLastmod.get(entry.url);
+      const entryNeedsUpdate =
+        storedLastmod === undefined || Boolean(entry.lastmod && storedLastmod !== entry.lastmod);
+      if (entryNeedsUpdate) {
+        pendingEntries.push(entry);
+      } else {
+        this.skipped += 1;
+      }
+    }
+    this.current = this.skipped;
+
+    if (pendingEntries.length === 0) {
+      this.status = 'completed';
+      this.workersActive = 0;
+      this.activeRobot = 'idle';
+      this.addLog(`Toutes les fiches sont déjà à jour (${this.skipped} ignorée(s)).`);
+      return { preflightOk: true };
+    }
+
     this.addLog(
-      `Robot Extracteur démarré (${usePlaywright ? 'Playwright Hybride' : 'HTTP/API Rapide'}) sur ${entries.length} fiches.`,
+      `Robot Extracteur + Renfort x${workerCount} démarré (${
+        usePlaywright ? 'Playwright Hybride' : 'HTTP/API Rapide'
+      }) : ${pendingEntries.length} fiche(s) à traiter (${this.skipped} déjà à jour).`,
     );
 
-    let browser: Browser | null = null;
-    let context: BrowserContext | null = null;
-    let preflightChecked = !runPreflight;
     let preflightOk = true;
+    let cursor = 0;
+    let consecutiveBlocks = 0;
+
+    const persistExtracted = async (
+      entry: SitemapEntry,
+      extracted: {
+        mediaType: MediaType;
+        titre: string;
+        titreSerie: string | null;
+        saison: number | null;
+        episode: number | null;
+        codeEpisode: string | null;
+        annee: number | null;
+        slug: string;
+        cleTri: string;
+        tmdbId: string | null;
+        lecteurs: Array<PlayerUpsertInput & { detail: string }>;
+      },
+    ) => {
+      const filmMeta = {
+        media_type: extracted.mediaType,
+        titre_serie: extracted.titreSerie,
+        saison: extracted.saison,
+        episode: extracted.episode,
+        code_episode: extracted.codeEpisode,
+        annee: extracted.annee,
+        slug: extracted.slug,
+        cle_tri: extracted.cleTri,
+      };
+
+      const filmId = this.db.upsertFilm(
+        extracted.titre,
+        extracted.tmdbId,
+        entry.url,
+        entry.lastmod,
+        filmMeta,
+      );
+      const savedCount = this.db.saveLecteurs(filmId, extracted.lecteurs);
+      this.playersSaved += savedCount;
+      this.deadDetected += extracted.lecteurs.filter((l) => l.statut === 'mort').length;
+
+      const syncRes = await this.db.syncFilmToSupabase(
+        extracted.titre,
+        extracted.tmdbId,
+        entry.url,
+        entry.lastmod,
+        extracted.lecteurs,
+        filmMeta,
+      );
+
+      return { savedCount, syncRes };
+    };
 
     try {
-      if (usePlaywright) {
-        const launched = await this.launchPlaywrightBrowser();
-        browser = launched.browser;
-        context = launched.context;
-      }
+      // 1. Test initial obligatoire sur la 1ère fiche en attente avant de lancer les ouvriers parallèles
+      if (runPreflight) {
+        const firstEntry = pendingEntries[0];
+        cursor = 1;
+        this.current = this.skipped + 1;
+        this.currentUrl = firstEntry.url;
+        this.addLog(`Test automatique initial sur la 1ère fiche : ${firstEntry.url}`);
 
-      const pendingCountTotal = entries.filter(
-        (e) => options.forceRescan || this.db.needsUpdate(e.url, e.lastmod),
-      ).length;
-
-      for (let i = 0; i < entries.length; i += 1) {
-        if (this.stopRequested) {
-          this.status = 'stopped';
-          this.addLog('Arrêt du Robot Extracteur confirmé.');
-          break;
-        }
-
-        while (this.pauseRequested && !this.stopRequested) {
-          this.status = 'paused';
-          await sleep(400);
-        }
-
-        if (this.stopRequested) {
-          this.status = 'stopped';
-          break;
-        }
-
-        this.status = 'running';
-        const entry = entries[i];
-        this.current = i + 1;
-        this.currentUrl = entry.url;
-
-        if (!options.forceRescan && !this.db.needsUpdate(entry.url, entry.lastmod)) {
-          this.skipped += 1;
-          continue;
-        }
-
-        const isPreflightEntry = !preflightChecked;
-        if (isPreflightEntry) {
-          this.addLog(`Test automatique initial sur la 1ère fiche : ${entry.url}`);
-        }
-
+        let firstBrowser: Browser | null = null;
+        let firstContext: BrowserContext | null = null;
         try {
+          if (usePlaywright) {
+            const launched = await this.launchPlaywrightBrowser();
+            firstBrowser = launched.browser;
+            firstContext = launched.context;
+          }
+
           const extracted =
-            usePlaywright && context
+            usePlaywright && firstContext
               ? await this.extractMovieWithPlaywrightContext(
-                  context,
-                  entry.url,
+                  firstContext,
+                  firstEntry.url,
                   options.verifyDeadLinks,
                 )
-              : await this.extractMovieViaHttp(entry.url, options.verifyDeadLinks);
+              : await this.extractMovieViaHttp(firstEntry.url, options.verifyDeadLinks);
 
-          if (isPreflightEntry && extracted.lecteurs.length === 0) {
-            preflightChecked = true;
-            preflightOk = false;
+          if (extracted.lecteurs.length === 0) {
             this.errors += 1;
-            const diag = diagnosePreflightFailure({
-              playersCount: 0,
-              url: entry.url,
-            });
+            const diag = diagnosePreflightFailure({ playersCount: 0, url: firstEntry.url });
             this.preflightResult = {
               ok: false,
               titre: extracted.titre,
-              url: entry.url,
+              url: firstEntry.url,
               playersCount: 0,
               title: diag.title,
               message: diag.message,
@@ -1444,158 +1606,213 @@ export class RobotOrchestrator {
               title: diag.title,
               message: diag.message,
               actionHint: diag.actionHint,
-              testedUrl: entry.url,
+              testedUrl: firstEntry.url,
               playersFound: 0,
             });
             this.status = 'error';
             return { preflightOk: false };
           }
 
-          const filmMeta = {
-            media_type: extracted.mediaType,
-            titre_serie: extracted.titreSerie,
-            saison: extracted.saison,
-            episode: extracted.episode,
-            code_episode: extracted.codeEpisode,
-            annee: extracted.annee,
-            slug: extracted.slug,
-            cle_tri: extracted.cleTri,
-          };
-
-          const filmId = this.db.upsertFilm(
-            extracted.titre,
-            extracted.tmdbId,
-            entry.url,
-            entry.lastmod,
-            filmMeta,
-          );
-          const savedCount = this.db.saveLecteurs(filmId, extracted.lecteurs);
-          this.playersSaved += savedCount;
-          this.deadDetected += extracted.lecteurs.filter((l) => l.statut === 'mort').length;
-
-          const syncRes = await this.db.syncFilmToSupabase(
-            extracted.titre,
-            extracted.tmdbId,
-            entry.url,
-            entry.lastmod,
-            extracted.lecteurs,
-            filmMeta,
-          );
-
-          if (isPreflightEntry) {
-            preflightChecked = true;
-            if (this.db.isSupabaseConfigured() && !syncRes.synced && syncRes.error) {
-              preflightOk = false;
-              this.errors += 1;
-              const diag = diagnosePreflightFailure({
-                playersCount: savedCount,
-                supabaseError: syncRes.error,
-                url: entry.url,
-              });
-              this.preflightResult = {
-                ok: false,
-                titre: extracted.titre,
-                url: entry.url,
-                playersCount: savedCount,
-                title: diag.title,
-                message: diag.message,
-                actionHint: diag.actionHint,
-                testedAt: new Date().toISOString(),
-              };
-              await this.notifyUser({
-                level: 'error',
-                stage: 'preflight',
-                title: diag.title,
-                message: diag.message,
-                actionHint: diag.actionHint,
-                testedUrl: entry.url,
-                playersFound: savedCount,
-              });
-              this.status = 'error';
-              return { preflightOk: false };
-            }
-
-            preflightOk = true;
-            const remaining = Math.max(0, pendingCountTotal - 1);
-            const msg =
-              remaining > 0
-                ? `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s). Le robot continue automatiquement sur ${remaining} fiche(s) restante(s).`
-                : `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s).`;
-            this.preflightResult = {
-              ok: true,
-              titre: extracted.titre,
-              url: entry.url,
+          const { savedCount, syncRes } = await persistExtracted(firstEntry, extracted);
+          if (this.db.isSupabaseConfigured() && !syncRes.synced && syncRes.error) {
+            this.errors += 1;
+            const diag = diagnosePreflightFailure({
               playersCount: savedCount,
-              title: `Test initial réussi (${savedCount} lecteur(s))`,
-              message: msg,
+              supabaseError: syncRes.error,
+              url: firstEntry.url,
+            });
+            this.preflightResult = {
+              ok: false,
+              titre: extracted.titre,
+              url: firstEntry.url,
+              playersCount: savedCount,
+              title: diag.title,
+              message: diag.message,
+              actionHint: diag.actionHint,
               testedAt: new Date().toISOString(),
             };
             await this.notifyUser({
-              level: 'success',
+              level: 'error',
               stage: 'preflight',
-              title: `Test initial réussi — ${extracted.titre}`,
-              message: msg,
-              testedUrl: entry.url,
+              title: diag.title,
+              message: diag.message,
+              actionHint: diag.actionHint,
+              testedUrl: firstEntry.url,
               playersFound: savedCount,
             });
+            this.status = 'error';
+            return { preflightOk: false };
           }
 
+          const remaining = Math.max(0, pendingEntries.length - 1);
+          const msg =
+            remaining > 0
+              ? `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s). Renfort x${workerCount} activé sur ${remaining} fiche(s) restante(s).`
+              : `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s).`;
+          this.preflightResult = {
+            ok: true,
+            titre: extracted.titre,
+            url: firstEntry.url,
+            playersCount: savedCount,
+            title: `Test initial réussi (${savedCount} lecteur(s))`,
+            message: msg,
+            testedAt: new Date().toISOString(),
+          };
+          await this.notifyUser({
+            level: 'success',
+            stage: 'preflight',
+            title: `Test initial réussi — ${extracted.titre}`,
+            message: msg,
+            testedUrl: firstEntry.url,
+            playersFound: savedCount,
+          });
           const syncSuffix = this.db.isSupabaseConfigured()
             ? syncRes.synced
               ? ' · Supabase OK'
               : ` · Supabase erreur (${syncRes.error || 'inconnue'})`
             : '';
-
-          this.addLog(
-            `[${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`,
-          );
+          this.addLog(`[${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`);
         } catch (err) {
           this.errors += 1;
           const errMsg = err instanceof Error ? err.message : 'Échec';
-
-          if (isPreflightEntry) {
-            preflightChecked = true;
-            preflightOk = false;
-            const diag = diagnosePreflightFailure({
-              errorMessage: errMsg,
-              url: entry.url,
-            });
-            this.preflightResult = {
-              ok: false,
-              url: entry.url,
-              playersCount: 0,
-              title: diag.title,
-              message: diag.message,
-              actionHint: diag.actionHint,
-              testedAt: new Date().toISOString(),
-            };
-            await this.notifyUser({
-              level: 'error',
-              stage: 'preflight',
-              title: diag.title,
-              message: diag.message,
-              actionHint: diag.actionHint,
-              testedUrl: entry.url,
-              playersFound: 0,
-            });
-            this.status = 'error';
-            return { preflightOk: false };
-          }
-
-          this.addLog(`Erreur [${this.current}/${this.total}] ${entry.url} : ${errMsg}`);
-        }
-
-        if (i < entries.length - 1 && !this.stopRequested) {
-          const minMs = Math.max(0.5, options.delayMinSec) * 1000;
-          const maxMs = Math.max(minMs, options.delayMaxSec * 1000);
-          const delayMs = minMs + Math.random() * (maxMs - minMs);
-          await sleep(delayMs);
+          const diag = diagnosePreflightFailure({ errorMessage: errMsg, url: firstEntry.url });
+          this.preflightResult = {
+            ok: false,
+            url: firstEntry.url,
+            playersCount: 0,
+            title: diag.title,
+            message: diag.message,
+            actionHint: diag.actionHint,
+            testedAt: new Date().toISOString(),
+          };
+          await this.notifyUser({
+            level: 'error',
+            stage: 'preflight',
+            title: diag.title,
+            message: diag.message,
+            actionHint: diag.actionHint,
+            testedUrl: firstEntry.url,
+            playersFound: 0,
+          });
+          this.status = 'error';
+          return { preflightOk: false };
+        } finally {
+          if (firstContext) await firstContext.close().catch(() => undefined);
+          if (firstBrowser) await firstBrowser.close().catch(() => undefined);
         }
       }
 
-      if (!this.stopRequested) {
+      // 2. Exécution parallèle avec Robot Renfort (chunks de 200 fiches en Playwright pour recycler Chromium sans fuite RAM)
+      const chunkSize = usePlaywright ? 200 : pendingEntries.length;
+      while (cursor < pendingEntries.length && !this.stopRequested) {
+        const chunkEnd = Math.min(pendingEntries.length, cursor + chunkSize);
+        const remainingInChunk = chunkEnd - cursor;
+        const activePoolSize = Math.max(1, Math.min(workerCount, remainingInChunk));
+        this.workersActive = activePoolSize;
+
+        let browser: Browser | null = null;
+        let context: BrowserContext | null = null;
+
+        try {
+          if (usePlaywright) {
+            const launched = await this.launchPlaywrightBrowser();
+            browser = launched.browser;
+            context = launched.context;
+          }
+
+          const runWorker = async (workerId: number): Promise<void> => {
+            while (!this.stopRequested) {
+              while (this.pauseRequested && !this.stopRequested) {
+                this.status = 'paused';
+                await sleep(400);
+              }
+              if (this.stopRequested) {
+                this.status = 'stopped';
+                break;
+              }
+              if (cursor >= chunkEnd) {
+                break;
+              }
+
+              const idx = cursor;
+              cursor += 1;
+              const entry = pendingEntries[idx];
+
+              this.status = 'running';
+              this.current = this.skipped + idx + 1;
+              this.currentUrl = entry.url;
+
+              try {
+                const extracted =
+                  usePlaywright && context
+                    ? await this.extractMovieWithPlaywrightContext(
+                        context,
+                        entry.url,
+                        options.verifyDeadLinks,
+                      )
+                    : await this.extractMovieViaHttp(entry.url, options.verifyDeadLinks);
+
+                consecutiveBlocks = 0;
+                const { savedCount, syncRes } = await persistExtracted(entry, extracted);
+                const syncSuffix = this.db.isSupabaseConfigured()
+                  ? syncRes.synced
+                    ? ' · Supabase OK'
+                    : ` · Supabase erreur (${syncRes.error || 'inconnue'})`
+                  : '';
+
+                this.addLog(
+                  `[Ouvrier ${workerId} · ${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`,
+                );
+              } catch (err) {
+                this.errors += 1;
+                const errMsg = err instanceof Error ? err.message : 'Échec';
+                this.addLog(
+                  `Erreur [Ouvrier ${workerId} · ${this.current}/${this.total}] ${entry.url} : ${errMsg}`,
+                );
+
+                const lowerErr = errMsg.toLowerCase();
+                if (
+                  lowerErr.includes('403') ||
+                  lowerErr.includes('429') ||
+                  lowerErr.includes('503') ||
+                  lowerErr.includes('cloudflare') ||
+                  lowerErr.includes('timeout')
+                ) {
+                  consecutiveBlocks += 1;
+                  if (consecutiveBlocks >= 5) {
+                    consecutiveBlocks = 0;
+                    this.addLog(
+                      'Protection anti-bot détectée : pause automatique 8s du renfort pour préserver l’IP.',
+                    );
+                    await sleep(8000);
+                  }
+                }
+              }
+
+              if (cursor < chunkEnd && !this.stopRequested) {
+                const minMs = Math.max(0.5, options.delayMinSec) * 1000;
+                const maxMs = Math.max(minMs, options.delayMaxSec * 1000);
+                const delayMs = minMs + Math.random() * (maxMs - minMs);
+                await sleep(delayMs);
+              }
+            }
+          };
+
+          await Promise.all(
+            Array.from({ length: activePoolSize }, (_, wIdx) => runWorker(wIdx + 1)),
+          );
+        } finally {
+          if (context) await context.close().catch(() => undefined);
+          if (browser) await browser.close().catch(() => undefined);
+        }
+      }
+
+      if (this.stopRequested) {
+        this.status = 'stopped';
+        this.addLog('Arrêt du Robot Extracteur confirmé.');
+      } else {
         this.status = 'completed';
-        const summaryMsg = `Extraction terminée : ${this.playersSaved} lecteur(s) sauvé(s), ${this.skipped} ignoré(s), ${this.errors} erreur(s).`;
+        const summaryMsg = `Extraction terminée (Renfort x${workerCount}) : ${this.playersSaved} lecteur(s) sauvé(s), ${this.skipped} ignoré(s), ${this.errors} erreur(s).`;
         this.addLog(summaryMsg);
         if (this.playersSaved > 0 || this.errors > 0) {
           await this.notifyUser({
@@ -1623,9 +1840,8 @@ export class RobotOrchestrator {
       return { preflightOk: false };
     } finally {
       this.activeRobot = 'idle';
+      this.workersActive = 0;
       this.currentUrl = '';
-      if (context) await context.close().catch(() => undefined);
-      if (browser) await browser.close().catch(() => undefined);
     }
   }
 
@@ -1656,6 +1872,7 @@ export class RobotOrchestrator {
     this.errors = 0;
     this.playersSaved = 0;
     this.deadDetected = 0;
+    this.workersActive = 4;
     this.currentUrl = '';
 
     void this.runHealthCheckLoop(targets);
@@ -1664,45 +1881,53 @@ export class RobotOrchestrator {
   private async runHealthCheckLoop(
     targets: Array<{ id: number; url_iframe: string; url_source: string; nom_serveur: string }>,
   ): Promise<void> {
-    this.addLog(`Robot Vérificateur démarré sur ${targets.length} lecteur(s).`);
+    const CHECK_BATCH = 4;
+    this.workersActive = Math.min(CHECK_BATCH, targets.length);
+    this.addLog(
+      `Robot Vérificateur démarré sur ${targets.length} lecteur(s) (parallèle x${this.workersActive}).`,
+    );
 
     try {
-      for (let i = 0; i < targets.length; i += 1) {
+      for (let i = 0; i < targets.length; i += CHECK_BATCH) {
         if (this.stopRequested) {
           this.status = 'stopped';
           this.addLog('Arrêt du Robot Vérificateur.');
           break;
         }
 
-        const target = targets[i];
-        this.current = i + 1;
-        this.currentUrl = target.url_iframe;
+        const chunk = targets.slice(i, i + CHECK_BATCH);
+        this.currentUrl = chunk[0]?.url_iframe || '';
 
-        // Ne pas faire d'appels réseau sur les domaines fictifs de démonstration
-        if (target.url_iframe.includes('.example.test')) {
-          this.playersSaved += 1;
-          this.addLog(`[${this.current}/${this.total}] Démo conservée : ${target.nom_serveur}`);
-          await sleep(180);
-          continue;
-        }
+        await Promise.all(
+          chunk.map(async (target, offset) => {
+            this.current = Math.max(this.current, i + offset + 1);
 
-        const result = await this.checkDeadLink(target.url_iframe, target.url_source);
-        this.db.updateLecteurStatus(target.id, result.statut);
-        await this.db.syncLecteurStatusToSupabase(
-          target.url_source,
-          target.url_iframe,
-          result.statut,
+            if (target.url_iframe.includes('.example.test')) {
+              this.playersSaved += 1;
+              this.addLog(`[${i + offset + 1}/${this.total}] Démo conservée : ${target.nom_serveur}`);
+              return;
+            }
+
+            const result = await this.checkDeadLink(target.url_iframe, target.url_source);
+            this.db.updateLecteurStatus(target.id, result.statut);
+            await this.db.syncLecteurStatusToSupabase(
+              target.url_source,
+              target.url_iframe,
+              result.statut,
+            );
+            this.playersSaved += 1;
+            if (result.statut === 'mort') {
+              this.deadDetected += 1;
+              this.addLog(
+                `[MORT] ${target.nom_serveur} (${result.detail}) -> ${target.url_iframe}`,
+              );
+            } else if ((i + offset) % 10 === 0 || i + offset < 8) {
+              this.addLog(`[ACTIF] ${target.nom_serveur} (${result.detail})`);
+            }
+          }),
         );
-        this.playersSaved += 1;
-        if (result.statut === 'mort') {
-          this.deadDetected += 1;
-          this.addLog(
-            `[MORT] ${target.nom_serveur} (${result.detail}) -> ${target.url_iframe}`,
-          );
-        } else {
-          this.addLog(`[ACTIF] ${target.nom_serveur} (${result.detail})`);
-        }
-        await sleep(250);
+
+        await sleep(150);
       }
 
       if (!this.stopRequested) {
@@ -1718,6 +1943,7 @@ export class RobotOrchestrator {
       );
     } finally {
       this.activeRobot = 'idle';
+      this.workersActive = 0;
       this.currentUrl = '';
     }
   }
@@ -1875,9 +2101,11 @@ export class RobotOrchestrator {
         return;
       }
 
-      const pendingCount = this.discoveredEntries.filter((e) =>
-        this.db.needsUpdate(e.url, e.lastmod),
-      ).length;
+      const knownLastmod = this.db.getUrlLastmodMap();
+      const pendingCount = this.discoveredEntries.filter((e) => {
+        const storedLastmod = knownLastmod.get(e.url);
+        return storedLastmod === undefined || Boolean(e.lastmod && storedLastmod !== e.lastmod);
+      }).length;
 
       // Étape 2 : Test auto sur 1 fiche + extraction des fiches en attente
       if (pendingCount === 0) {
@@ -1900,6 +2128,7 @@ export class RobotOrchestrator {
       } else {
         const batchRes = await this.runBatchLoop({
           engineMode: cfg.engine_mode,
+          concurrency: cfg.concurrency,
           verifyDeadLinks: true,
           forceRescan: false,
           delayMinSec: cfg.delay_min_sec,

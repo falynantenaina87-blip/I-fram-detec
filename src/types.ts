@@ -79,6 +79,7 @@ export interface AutopilotStatusSnapshot {
   intervalMinutes: number;
   runHealthCheck: boolean;
   engineMode: 'playwright' | 'http';
+  concurrency: number;
   delayMinSec: number;
   delayMaxSec: number;
   lastRunAt: string | null;
@@ -108,6 +109,8 @@ export interface RobotStatusSnapshot {
   errors: number;
   playersSaved: number;
   deadDetected: number;
+  workersActive: number;
+  workersConfigured: number;
   currentUrl: string;
   sitemapSummary: {
     subSitemapsCount: number;

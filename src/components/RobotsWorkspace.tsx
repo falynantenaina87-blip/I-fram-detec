@@ -33,6 +33,8 @@ interface RobotsWorkspaceProps {
   onOpenSupabaseWindow: () => void;
   engineMode: 'playwright' | 'http';
   onEngineModeChange: (mode: 'playwright' | 'http') => void;
+  concurrency: number;
+  onConcurrencyChange: (workers: number) => void;
   verifyDeadLinks: boolean;
   onVerifyDeadLinksChange: (val: boolean) => void;
   forceRescan: boolean;
@@ -52,6 +54,7 @@ interface RobotsWorkspaceProps {
     interval_minutes?: number;
     run_health_check?: boolean;
     engine_mode?: 'playwright' | 'http';
+    concurrency?: number;
     delay_min_sec?: number;
     delay_max_sec?: number;
   }) => Promise<void>;
@@ -101,6 +104,8 @@ export function RobotsWorkspace({
   onOpenSupabaseWindow,
   engineMode,
   onEngineModeChange,
+  concurrency,
+  onConcurrencyChange,
   verifyDeadLinks,
   onVerifyDeadLinksChange,
   forceRescan,
@@ -566,8 +571,8 @@ export function RobotsWorkspace({
                 <FileSearch className="h-4 w-4 text-slate-400" aria-hidden="true" />
               </div>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Explore <code className="font-mono text-xs text-slate-800">/sitemap.xml</code> et{' '}
-                <code className="font-mono text-xs text-slate-800">/sitemap_index.xml</code>, indexe films, séries et animés (1000+ ép.) via{' '}
+                Explore <code className="font-mono text-xs text-slate-800">/sitemap_index.xml</code> et{' '}
+                <code className="font-mono text-xs text-slate-800">/sitemap.xml</code> en parallèle (x6), indexe films, séries et animés via{' '}
                 <code className="font-mono text-xs text-slate-800">&lt;lastmod&gt;</code>.
               </p>
 
@@ -637,6 +642,30 @@ export function RobotsWorkspace({
                     <option value="http">HTTP / API Rapide</option>
                   </select>
                 </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="worker-concurrency-select" className="text-slate-600">
+                    Renfort parallèle
+                  </label>
+                  <select
+                    id="worker-concurrency-select"
+                    value={concurrency}
+                    onChange={(e) => onConcurrencyChange(Number(e.target.value))}
+                    disabled={isBusy}
+                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800"
+                  >
+                    <option value={1}>1 ouvrier (Prudent)</option>
+                    <option value={2}>2 ouvriers (Équilibré)</option>
+                    <option value={3}>3 ouvriers (Recommandé HTTP)</option>
+                    <option value={4}>4 ouvriers (Rapide HTTP)</option>
+                  </select>
+                </div>
+
+                {engineMode === 'playwright' && config.chromiumAvailable && concurrency > 2 && (
+                  <p className="text-[11px] leading-snug text-amber-700">
+                    Sous Playwright (512 Mo RAM), limité à 2 onglets. Choisissez « HTTP / API Rapide » pour activer x{concurrency}.
+                  </p>
+                )}
 
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-600">Délai aléatoire (sec)</span>
@@ -889,6 +918,11 @@ export function RobotsWorkspace({
             <span>
               État : <strong className="text-slate-900">{STATUS_LABELS[robotStatus.status]}</strong>
             </span>
+            {robotStatus.workersActive > 0 && (
+              <span className="text-blue-700">
+                Renfort : x{robotStatus.workersActive}
+              </span>
+            )}
             <span>
               Progression : {robotStatus.current}/{robotStatus.total} ({progressPct}%)
             </span>

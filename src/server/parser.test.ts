@@ -6,6 +6,7 @@ import {
   diagnosePreflightFailure,
   evaluateDeadLinkResponse,
   extractIframeFromPayload,
+  extractMadaraChapterSources,
   extractResolveParamsFromUrl,
   extractTmdbIdFromUrl,
   isContainerIframeUrl,
@@ -14,6 +15,7 @@ import {
   normalizeBaseUrl,
   normalizeLanguage,
   normalizePlayerInfo,
+  normalizeWorkerConcurrency,
   parseCookiesForOrigin,
   parseMovieSitemap,
   parseSitemapIndex,
@@ -40,7 +42,33 @@ test('parseSitemapIndex keeps film, series, anime, and Madara wp-manga sitemaps 
     'https://source.example.test/series-sitemap1.xml',
     'https://source.example.test/animes-sitemap1.xml',
     'https://source.example.test/episodes-sitemap1.xml',
+  ]);
+
+  const vitrineOnlyXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap><loc>https://source.example.test/page-sitemap.xml</loc></sitemap>
+      <sitemap><loc>https://source.example.test/wp-manga-sitemap1.xml</loc></sitemap>
+      <sitemap><loc>https://source.example.test/wp-manga-genre-sitemap.xml</loc></sitemap>
+    </sitemapindex>`;
+
+  assert.deepEqual(parseSitemapIndex(vitrineOnlyXml), [
     'https://source.example.test/wp-manga-sitemap1.xml',
+  ]);
+});
+
+test('parseSitemapIndex prioritizes wp-manga-chapters-sitemap* over wp-manga-sitemap* vitrines', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap><loc>https://voiranime.example.test/wp-manga-sitemap.xml</loc></sitemap>
+      <sitemap><loc>https://voiranime.example.test/wp-manga-sitemap2.xml</loc></sitemap>
+      <sitemap><loc>https://voiranime.example.test/wp-manga-chapters-sitemap1.xml</loc></sitemap>
+      <sitemap><loc>https://voiranime.example.test/wp-manga-chapters-sitemap100.xml</loc></sitemap>
+      <sitemap><loc>https://voiranime.example.test/wp-manga-genre-sitemap.xml</loc></sitemap>
+    </sitemapindex>`;
+
+  assert.deepEqual(parseSitemapIndex(xml), [
+    'https://voiranime.example.test/wp-manga-chapters-sitemap1.xml',
+    'https://voiranime.example.test/wp-manga-chapters-sitemap100.xml',
   ]);
 });
 
@@ -181,6 +209,22 @@ test('classifyAndNormalizeMedia supports Madara 1000+ episodes, S2 slugs, and VO
   assert.equal(rayearthVostfr.code_episode, 'S01E09');
   assert.equal(rayearthVf.titre_serie, rayearthVostfr.titre_serie);
   assert.ok(rayearthVf.cle_tri < rayearthVostfr.cle_tri);
+
+  const dirtyOnePiece = classifyAndNormalizeMedia({
+    rawTitle: 'Regarder gratuitement One Piece en HD- Voiranime',
+    url: 'https://voiranime.example.test/anime/one-piece/one-piece-1111-vostfr/',
+  });
+  assert.equal(dirtyOnePiece.titre, 'One Piece — S01E1111');
+  assert.equal(dirtyOnePiece.titre_serie, 'One Piece');
+  assert.equal(dirtyOnePiece.code_episode, 'S01E1111');
+
+  const duplicatedTitle = classifyAndNormalizeMedia({
+    rawTitle: 'The Ramparts of Ice 2 - The Ramparts of Ice 2 - 07 VOSTFR - 07 - Voiranime',
+    url: 'https://voiranime.example.test/anime/the-ramparts-of-ice-2/the-ramparts-of-ice-2-07-vostfr/',
+  });
+  assert.equal(duplicatedTitle.titre, 'The Ramparts of Ice 2 — S01E07');
+  assert.equal(duplicatedTitle.titre_serie, 'The Ramparts of Ice 2');
+  assert.equal(duplicatedTitle.code_episode, 'S01E07');
 });
 
 test('normalizePlayerInfo cleans counter digits, Madara host-select options, and inherits fallback VO/VF language', () => {
@@ -292,12 +336,47 @@ test('detectLanguage & normalizeLanguage recognize VF, TRUEFRENCH, SUBFRENCH, VO
   assert.equal(detectLanguage('Lecteurvideo'), 'Inconnue');
 });
 
-test('evaluateDeadLinkResponse detects HTTP 404/410 and expiration strings', () => {
+test('evaluateDeadLinkResponse detects HTTP 404/410 and expiration strings while deferring 403/429/5xx blocks', () => {
   assert.equal(evaluateDeadLinkResponse(404, '').statut, 'mort');
   assert.equal(evaluateDeadLinkResponse(410, '').statut, 'mort');
+  assert.equal(evaluateDeadLinkResponse(503, 'Just a moment...').statut, 'actif');
+  assert.equal(evaluateDeadLinkResponse(403, 'Attention Required').statut, 'actif');
+  assert.equal(evaluateDeadLinkResponse(429, 'Too Many Requests').statut, 'actif');
   assert.equal(evaluateDeadLinkResponse(200, 'File is no longer available as it expired').statut, 'mort');
   assert.equal(evaluateDeadLinkResponse(200, 'Sorry This video not found!').statut, 'mort');
   assert.equal(evaluateDeadLinkResponse(200, '<html><video src="ok"></video></html>').statut, 'actif');
+});
+
+test('extractMadaraChapterSources extracts all embedded thisChapterSources iframe players', () => {
+  const html = `
+    <html><body>
+      <script>
+        var thisChapterSources = {
+          "LECTEUR myTV": "<iframe src=\\"https://cdn1.example.test/e/abc\\" allowfullscreen></iframe>",
+          "LECTEUR MOON": "<iframe src=\\"//cdn2.example.test/e/def\\"></iframe>",
+          "LECTEUR VOE": "<iframe data-src=\\"https://voe.example.test/e/ghi\\"></iframe>",
+          "TRAILER": "<iframe src=\\"https://www.youtube.com/embed/xyz\\"></iframe>"
+        };
+      </script>
+    </body></html>
+  `;
+  assert.deepEqual(extractMadaraChapterSources(html), [
+    {
+      serverLabel: 'Serveur 1',
+      itemLabel: 'LECTEUR myTV',
+      iframeUrl: 'https://cdn1.example.test/e/abc',
+    },
+    {
+      serverLabel: 'Serveur 2',
+      itemLabel: 'LECTEUR MOON',
+      iframeUrl: 'https://cdn2.example.test/e/def',
+    },
+    {
+      serverLabel: 'Serveur 3',
+      itemLabel: 'LECTEUR VOE',
+      iframeUrl: 'https://voe.example.test/e/ghi',
+    },
+  ]);
 });
 
 test('validatePublicHttpUrl blocks private/loopback URLs and enforces optional host', () => {
@@ -359,5 +438,17 @@ test('diagnosePreflightFailure maps HTTP 403, 0 players, timeouts, and Supabase 
 
   const net = diagnosePreflightFailure({ errorMessage: 'fetch failed ECONNREFUSED' });
   assert.equal(net.code, 'TIMEOUT_OR_NETWORK');
+});
+
+test('normalizeWorkerConcurrency caps playwright to 2 tabs and http to 1..4 workers', () => {
+  assert.equal(normalizeWorkerConcurrency(undefined, 'http'), 3);
+  assert.equal(normalizeWorkerConcurrency(0, 'http'), 3);
+  assert.equal(normalizeWorkerConcurrency(4, 'http'), 4);
+  assert.equal(normalizeWorkerConcurrency(10, 'http'), 4);
+  assert.equal(normalizeWorkerConcurrency(1, 'http'), 1);
+
+  assert.equal(normalizeWorkerConcurrency(undefined, 'playwright'), 2);
+  assert.equal(normalizeWorkerConcurrency(4, 'playwright'), 2);
+  assert.equal(normalizeWorkerConcurrency(1, 'playwright'), 1);
 });
 

@@ -66,6 +66,7 @@ export interface AutopilotConfigRecord {
   interval_minutes: number;
   run_health_check: boolean;
   engine_mode: 'playwright' | 'http';
+  concurrency: number;
   delay_min_sec: number;
   delay_max_sec: number;
   last_run_at: string | null;
@@ -166,6 +167,7 @@ export class MovieStorage {
         interval_minutes INTEGER NOT NULL DEFAULT 360,
         run_health_check INTEGER NOT NULL DEFAULT 1,
         engine_mode TEXT NOT NULL DEFAULT 'playwright',
+        concurrency INTEGER NOT NULL DEFAULT 3,
         delay_min_sec REAL NOT NULL DEFAULT 2,
         delay_max_sec REAL NOT NULL DEFAULT 4,
         last_run_at TEXT,
@@ -232,15 +234,27 @@ export class MovieStorage {
       this.db.exec("ALTER TABLE lecteurs ADD COLUMN fournisseur TEXT NOT NULL DEFAULT 'Iframe'");
     }
 
+    const autoCols = (
+      this.db.prepare('PRAGMA table_info(autopilot_config)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!autoCols.includes('concurrency')) {
+      this.db.exec('ALTER TABLE autopilot_config ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 3');
+    }
+
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_films_media_type ON films(media_type);
       CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON films(cle_tri);
     `);
 
-    // Backfill normalisé des fiches existantes sans cle_tri / slug ou avec ancien padding 3 chiffres
+    // Backfill normalisé des fiches existantes sans cle_tri / slug, avec ancien padding 3 chiffres, ou titres pollués SEO
     const unnormalizedFilms = this.db
       .prepare(
-        "SELECT id, titre, url_source, annee FROM films WHERE cle_tri IS NULL OR cle_tri = '' OR slug IS NULL OR slug = '' OR cle_tri GLOB '*|*|???|???|????'",
+        `SELECT id, titre, url_source, annee FROM films
+         WHERE cle_tri IS NULL OR cle_tri = '' OR slug IS NULL OR slug = ''
+            OR cle_tri GLOB '*|*|???|???|????'
+            OR LOWER(titre) LIKE '%gratuitement%'
+            OR LOWER(titre) LIKE '%voiranime%'
+            OR LOWER(titre) LIKE '%en hd%'`,
       )
       .all() as Array<{ id: number; titre: string; url_source: string; annee: number | null }>;
 
@@ -316,6 +330,17 @@ export class MovieStorage {
     if (!row) return true;
     if (lastmod && row.lastmod !== lastmod) return true;
     return false;
+  }
+
+  getUrlLastmodMap(): Map<string, string | null> {
+    const rows = this.db
+      .prepare('SELECT url_source, lastmod FROM films')
+      .all() as Array<{ url_source: string; lastmod: string | null }>;
+    const map = new Map<string, string | null>();
+    for (const r of rows) {
+      map.set(r.url_source, r.lastmod);
+    }
+    return map;
   }
 
   upsertFilm(
@@ -560,24 +585,39 @@ export class MovieStorage {
     }
   }
 
+  private async fetchPaginatedSupabaseRows<T>(pathWithQuery: string, maxRows = 200000): Promise<T[]> {
+    const pageSize = 1000;
+    const all: T[] = [];
+    for (let offset = 0; offset < maxRows; offset += pageSize) {
+      const separator = pathWithQuery.includes('?') ? '&' : '?';
+      const resp = await fetch(
+        `${this.supabaseUrl}${pathWithQuery}${separator}limit=${pageSize}&offset=${offset}`,
+        { headers: this.supabaseHeaders() },
+      );
+      if (!resp.ok) {
+        if (offset === 0) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        break;
+      }
+      const batch = (await resp.json().catch(() => [])) as T[];
+      if (!Array.isArray(batch) || batch.length === 0) {
+        break;
+      }
+      all.push(...batch);
+      if (batch.length < pageSize) {
+        break;
+      }
+    }
+    return all;
+  }
+
   async hydrateFromSupabase(): Promise<{ hydrated: boolean; films: number; lecteurs: number; error?: string }> {
     if (!this.supabaseUrl || !this.supabaseKey) {
       return { hydrated: false, films: 0, lecteurs: 0 };
     }
     try {
-      const filmsResp = await fetch(
-        `${this.supabaseUrl}/rest/v1/films?select=id,media_type,titre,titre_serie,saison,episode,code_episode,annee,slug,cle_tri,tmdb_id,url_source,lastmod,date_ajout&order=id.asc&limit=10000`,
-        { headers: this.supabaseHeaders() },
-      );
-      if (!filmsResp.ok) {
-        return {
-          hydrated: false,
-          films: 0,
-          lecteurs: 0,
-          error: `Supabase films HTTP ${filmsResp.status}`,
-        };
-      }
-      const remoteFilms = (await filmsResp.json()) as Array<{
+      const remoteFilms = await this.fetchPaginatedSupabaseRows<{
         id: number;
         media_type?: MediaType;
         titre: string;
@@ -591,22 +631,20 @@ export class MovieStorage {
         tmdb_id: string | null;
         url_source: string;
         lastmod: string | null;
-      }>;
-
-      const lectResp = await fetch(
-        `${this.supabaseUrl}/rest/v1/lecteurs?select=film_id,nom_serveur,fournisseur,langue,url_iframe,statut&order=id.asc&limit=50000`,
-        { headers: this.supabaseHeaders() },
+      }>(
+        '/rest/v1/films?select=id,media_type,titre,titre_serie,saison,episode,code_episode,annee,slug,cle_tri,tmdb_id,url_source,lastmod,date_ajout&order=id.asc',
       );
-      const remoteLecteurs = lectResp.ok
-        ? ((await lectResp.json()) as Array<{
-            film_id: number;
-            nom_serveur: string;
-            fournisseur?: string | null;
-            langue: string | null;
-            url_iframe: string;
-            statut: 'actif' | 'mort';
-          }>)
-        : [];
+
+      const remoteLecteurs = await this.fetchPaginatedSupabaseRows<{
+        film_id: number;
+        nom_serveur: string;
+        fournisseur?: string | null;
+        langue: string | null;
+        url_iframe: string;
+        statut: 'actif' | 'mort';
+      }>(
+        '/rest/v1/lecteurs?select=film_id,nom_serveur,fournisseur,langue,url_iframe,statut&order=id.asc',
+      ).catch(() => []);
 
       const lectByRemoteFilmId = new Map<number, PlayerUpsertInput[]>();
       for (const l of remoteLecteurs) {
@@ -622,21 +660,28 @@ export class MovieStorage {
       }
 
       let savedLecteurs = 0;
-      for (const f of remoteFilms) {
-        const localFilmId = this.upsertFilm(f.titre, f.tmdb_id, f.url_source, f.lastmod, {
-          media_type: f.media_type,
-          titre_serie: f.titre_serie,
-          saison: f.saison,
-          episode: f.episode,
-          code_episode: f.code_episode,
-          annee: f.annee,
-          slug: f.slug,
-          cle_tri: f.cle_tri,
-        });
-        const players = lectByRemoteFilmId.get(f.id) || [];
-        if (players.length > 0) {
-          savedLecteurs += this.saveLecteurs(localFilmId, players);
+      this.db.exec('BEGIN');
+      try {
+        for (const f of remoteFilms) {
+          const localFilmId = this.upsertFilm(f.titre, f.tmdb_id, f.url_source, f.lastmod, {
+            media_type: f.media_type,
+            titre_serie: f.titre_serie,
+            saison: f.saison,
+            episode: f.episode,
+            code_episode: f.code_episode,
+            annee: f.annee,
+            slug: f.slug,
+            cle_tri: f.cle_tri,
+          });
+          const players = lectByRemoteFilmId.get(f.id) || [];
+          if (players.length > 0) {
+            savedLecteurs += this.saveLecteurs(localFilmId, players);
+          }
         }
+        this.db.exec('COMMIT');
+      } catch (innerErr) {
+        this.db.exec('ROLLBACK');
+        throw innerErr;
       }
 
       return { hydrated: true, films: remoteFilms.length, lecteurs: savedLecteurs };
@@ -943,25 +988,35 @@ export class MovieStorage {
 
     filmSql += ' ORDER BY COALESCE(cle_tri, titre) ASC, id ASC';
     const films = this.db.prepare(filmSql).all(...filmParams) as unknown as FilmRecord[];
+    if (films.length === 0) {
+      return [];
+    }
+
+    let lectSql = 'SELECT * FROM lecteurs WHERE 1=1';
+    const lectParams: string[] = [];
+    if (langue !== 'Toutes') {
+      lectSql += ' AND langue = ?';
+      lectParams.push(langue);
+    }
+    if (statut !== 'Tous') {
+      lectSql += ' AND statut = ?';
+      lectParams.push(statut);
+    }
+
+    const allLecteurs = this.db.prepare(lectSql).all(...lectParams) as unknown as LecteurRecord[];
+    const lectByFilmId = new Map<number, LecteurRecord[]>();
+    for (const l of allLecteurs) {
+      const list = lectByFilmId.get(l.film_id);
+      if (list) {
+        list.push(l);
+      } else {
+        lectByFilmId.set(l.film_id, [l]);
+      }
+    }
 
     const results: FilmWithLecteurs[] = [];
     for (const film of films) {
-      let lectSql = 'SELECT * FROM lecteurs WHERE film_id = ?';
-      const lectParams: Array<string | number> = [film.id];
-
-      if (langue !== 'Toutes') {
-        lectSql += ' AND langue = ?';
-        lectParams.push(langue);
-      }
-      if (statut !== 'Tous') {
-        lectSql += ' AND statut = ?';
-        lectParams.push(statut);
-      }
-
-      const rawLecteurs = this.db
-        .prepare(lectSql)
-        .all(...lectParams) as unknown as LecteurRecord[];
-
+      const rawLecteurs = lectByFilmId.get(film.id) || [];
       const lecteurs = sortLecteursDeterministically(rawLecteurs);
 
       if ((langue !== 'Toutes' || statut !== 'Tous') && lecteurs.length === 0) {
@@ -1238,17 +1293,22 @@ export class MovieStorage {
       interval_minutes: number;
       run_health_check: number;
       engine_mode: string;
+      concurrency: number | null;
       delay_min_sec: number;
       delay_max_sec: number;
       last_run_at: string | null;
       next_run_at: string | null;
     };
 
+    const rawConc = Number(row.concurrency);
+    const concurrency = Number.isFinite(rawConc) && rawConc >= 1 ? Math.min(4, Math.round(rawConc)) : 3;
+
     return {
       enabled: Boolean(row.enabled),
       interval_minutes: Number(row.interval_minutes) || 360,
       run_health_check: Boolean(row.run_health_check),
       engine_mode: row.engine_mode === 'http' ? 'http' : 'playwright',
+      concurrency,
       delay_min_sec: Number(row.delay_min_sec) || 2,
       delay_max_sec: Number(row.delay_max_sec) || 4,
       last_run_at: row.last_run_at || null,
@@ -1275,6 +1335,10 @@ export class MovieStorage {
       partial.engine_mode === 'http' || partial.engine_mode === 'playwright'
         ? partial.engine_mode
         : curr.engine_mode;
+    const concurrency =
+      partial.concurrency !== undefined
+        ? Math.max(1, Math.min(4, Math.round(Number(partial.concurrency) || 3)))
+        : curr.concurrency;
     const delayMin =
       partial.delay_min_sec !== undefined
         ? Math.max(0.5, Number(partial.delay_min_sec) || 2)
@@ -1290,7 +1354,7 @@ export class MovieStorage {
       .prepare(
         `UPDATE autopilot_config
          SET enabled = ?, interval_minutes = ?, run_health_check = ?,
-             engine_mode = ?, delay_min_sec = ?, delay_max_sec = ?,
+             engine_mode = ?, concurrency = ?, delay_min_sec = ?, delay_max_sec = ?,
              last_run_at = ?, next_run_at = ?
          WHERE id = 1`,
       )
@@ -1299,6 +1363,7 @@ export class MovieStorage {
         interval,
         runHealthCheck,
         engineMode,
+        concurrency,
         delayMin,
         delayMax,
         lastRunAt,

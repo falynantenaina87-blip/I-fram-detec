@@ -162,7 +162,16 @@ const DEAD_SIGNATURES = [
 
 const LANG_REGEX = /\b(VOSTFR|SUBFRENCH|VOST|TRUEFRENCH|FRENCH|VFQ|VFF|VF|MULTI|VO)\b/i;
 
+const EPISODE_CHAPTER_SITEMAP_TOKENS = [
+  'wp-manga-chapters-sitemap',
+  'chapters-sitemap',
+  'chapter-sitemap',
+  'episodes-sitemap',
+  'episode-sitemap',
+];
+
 const SITEMAP_ALLOW_TOKENS = [
+  ...EPISODE_CHAPTER_SITEMAP_TOKENS,
   'movies-sitemap',
   'movie-sitemap',
   'films-sitemap',
@@ -173,14 +182,11 @@ const SITEMAP_ALLOW_TOKENS = [
   'tv-sitemap',
   'animes-sitemap',
   'anime-sitemap',
-  'episodes-sitemap',
-  'episode-sitemap',
-  'wp-manga-sitemap',
-  'manga-sitemap',
-  'chapter-sitemap',
   'post-sitemap',
   'posts-sitemap',
 ];
+
+const SERIES_VITRINE_SITEMAP_TOKENS = ['wp-manga-sitemap', 'manga-sitemap'];
 
 const SITEMAP_DENY_TOKENS = [
   'page-sitemap',
@@ -328,6 +334,7 @@ export function sanitizeServerCookie(rawCookie: string | undefined): string | nu
 export function parseSitemapIndex(xmlText: string): string[] {
   const $ = cheerio.load(xmlText, { xmlMode: true });
   const preferred: string[] = [];
+  const vitrines: string[] = [];
   const fallback: string[] = [];
   const seen = new Set<string>();
 
@@ -339,12 +346,16 @@ export function parseSitemapIndex(xmlText: string): string[] {
     if (SITEMAP_DENY_TOKENS.some((deny) => lower.includes(deny))) return;
     if (SITEMAP_ALLOW_TOKENS.some((allow) => lower.includes(allow))) {
       preferred.push(loc);
+    } else if (SERIES_VITRINE_SITEMAP_TOKENS.some((v) => lower.includes(v))) {
+      vitrines.push(loc);
     } else {
       fallback.push(loc);
     }
   });
 
-  return preferred.length > 0 ? preferred : fallback;
+  if (preferred.length > 0) return preferred;
+  if (vitrines.length > 0) return vitrines;
+  return fallback;
 }
 
 export function parseMovieSitemap(xmlText: string): SitemapEntry[] {
@@ -437,14 +448,20 @@ export function formatEpisodeCode(saison: number | null, episode: number | null)
 
 function cleanRawTitleBase(rawTitle: string): string {
   let title = (rawTitle || '').replace(/\s+/g, ' ').trim();
-  // Retirer préfixes SEO courants ("Regarder ... en streaming")
-  title = title.replace(/^regarder\s+/i, '');
-  // Retirer suffixes de site ("| SiteName", "— SiteName", "- Streaming VF gratuit", "- Voiranime")
+  // Retirer préfixes SEO courants ("Regarder gratuitement ... en HD- Voiranime")
+  title = title.replace(/^(?:regarder\s+)?(?:gratuitement\s+)?/i, '');
+  // Retirer suffixes de site ("| SiteName", "— SiteName", "- Streaming VF gratuit", "en HD- Voiranime")
   title = title.replace(/\s+\|\s+[^|]+$/, '');
+  title = title.replace(/\s+en\s+(?:hd|vf|vostfr|vo|streaming)(?:\s*[-–—|].*)?$/i, '');
   title = title.replace(
-    /\s+[-–—]\s*(?:streaming|vf|vostfr|hd|gratuit|coflix|voirfilm|voiranime|episode|saison\s+\d+).*$/i,
+    /\s*[-–—]\s*(?:streaming|vf|vostfr|hd|gratuit|coflix|voirfilm|voiranime|episode|saison\s+\d+).*$/i,
     '',
   );
+  // Dédupliquer préfixe répété ("The Ramparts of Ice 2 - The Ramparts of Ice 2 - 07 VOSTFR")
+  const dupMatch = title.match(/^(.{3,}?)\s+[-–—]\s+\1(?:\s+[-–—]\s+.*)?$/i);
+  if (dupMatch) {
+    title = title.replace(/^(.{3,}?)\s+[-–—]\s+\1\b/i, '$1');
+  }
   // Retirer mentions entre crochets ou parenthèses de langue/qualité
   title = title.replace(
     /[\[(]\s*(?:VF|VFF|VFQ|VOSTFR|VOST|VO|MULTI|FRENCH|TRUEFRENCH|SUBFRENCH|HD|1080P|720P|4K)\s*[\])]/gi,
@@ -616,6 +633,8 @@ export function classifyAndNormalizeMedia(params: {
     .replace(/(?:[-–—:|·\s]*)\b\d{1,2}x\d{1,4}\b.*$/i, '')
     .replace(/(?:[-–—:|·\s]*)\bsaison\s*\d{1,2}\b.*$/i, '')
     .replace(/(?:[-–—:|·\s]*)\b(?:[ée]pisode|[ée]p\.?)\s*\d{1,4}\b.*$/i, '')
+    .replace(/\s[-–—:]\s*\d{1,4}(?:\s+(?:VOSTFR|VOST|SUBFRENCH|TRUEFRENCH|FRENCH|VFQ|VFF|VF|VO|MULTI))?\s*$/i, '')
+    .replace(/\s+(?:VOSTFR|VOST|SUBFRENCH|TRUEFRENCH|FRENCH|VFQ|VFF|VF|VO|MULTI)\s*$/i, '')
     .replace(/\s[-–—:]\s*\d{1,4}(?:\s+(?:VOSTFR|VOST|SUBFRENCH|TRUEFRENCH|FRENCH|VFQ|VFF|VF|VO|MULTI))?\s*$/i, '')
     .replace(/\s+(?:VOSTFR|VOST|SUBFRENCH|TRUEFRENCH|FRENCH|VFQ|VFF|VF|VO|MULTI)\s*$/i, '')
     .replace(/(?:[-–—:|·\s]+)\bS\d{1,2}\b\s*$/i, '')
@@ -823,9 +842,44 @@ export function extractIframeFromPayload(payload: unknown): string | null {
   return null;
 }
 
+export interface MadaraChapterSourceItem {
+  serverLabel: string;
+  itemLabel: string;
+  iframeUrl: string;
+}
+
+export function extractMadaraChapterSources(html: string): MadaraChapterSourceItem[] {
+  const match = (html || '').match(/var\s+thisChapterSources\s*=\s*(\{[\s\S]*?\})\s*;/i);
+  if (!match) return [];
+
+  let parsedObj: Record<string, unknown>;
+  try {
+    parsedObj = JSON.parse(match[1]) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+
+  const results: MadaraChapterSourceItem[] = [];
+  const entries = Object.entries(parsedObj);
+  for (let i = 0; i < entries.length; i += 1) {
+    const [label, rawHtml] = entries[i];
+    const iframeUrl = extractIframeFromPayload(rawHtml);
+    if (!iframeUrl || isIgnoredIframeUrl(iframeUrl)) continue;
+    results.push({
+      serverLabel: `Serveur ${i + 1}`,
+      itemLabel: label.replace(/\s+/g, ' ').trim(),
+      iframeUrl,
+    });
+  }
+  return results;
+}
+
 export function evaluateDeadLinkResponse(statusCode: number, bodyText: string): DeadLinkResult {
-  if (statusCode === 404 || statusCode === 410 || statusCode >= 500) {
+  if (statusCode === 404 || statusCode === 410) {
     return { statut: 'mort', detail: `HTTP ${statusCode}` };
+  }
+  if (statusCode === 403 || statusCode === 429 || statusCode >= 500) {
+    return { statut: 'actif', detail: `Vérif différée (HTTP ${statusCode})` };
   }
   const lower = (bodyText || '').slice(0, 20000).toLowerCase();
   for (const signature of DEAD_SIGNATURES) {
@@ -917,3 +971,17 @@ export function isContainerIframeUrl(rawUrl: string): boolean {
   const lower = (rawUrl || '').toLowerCase();
   return lower.includes('/embed.php') || lower.includes('/video.php');
 }
+
+export function normalizeWorkerConcurrency(
+  requested: unknown,
+  engineMode: 'playwright' | 'http',
+): number {
+  const num = Number(requested);
+  const defaultWorkers = engineMode === 'http' ? 3 : 2;
+  const maxWorkers = engineMode === 'http' ? 4 : 2;
+  if (!Number.isFinite(num) || num <= 0) {
+    return defaultWorkers;
+  }
+  return Math.max(1, Math.min(maxWorkers, Math.round(num)));
+}
+
