@@ -682,7 +682,7 @@ export class RobotOrchestrator {
       }
 
       if (subSitemaps.length > 0) {
-        const BATCH_SIZE = 12;
+        const BATCH_SIZE = process.env.RENDER ? 4 : 12;
         this.workersActive = Math.min(BATCH_SIZE, subSitemaps.length);
         this.addLog(
           `Sous-sitemaps médias détectés : ${subSitemaps.length} (renfort parallèle x${this.workersActive})`,
@@ -830,99 +830,109 @@ export class RobotOrchestrator {
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} lors du chargement de la fiche`);
     }
-    const html = await resp.text();
-    const $ = cheerio.load(html);
-    const rawTitre =
-      $('h1').first().text().trim() ||
-      $('meta[property="og:title"]').attr('content')?.trim() ||
-      $('title').first().text().trim() ||
-      'Média sans titre';
-
-    const tmdbMatch = html.match(/tmdb\s*[=:]\s*["']?(\d{2,10})/i);
-    const pidMatch = html.match(/(?:pid|post_id)\s*[=:]\s*["']?(\d{1,10})/i);
-    const yearMatch = html.match(/year\s*[=:]\s*["']?((?:19|20)\d{2})/i);
-    const tmdbId = tmdbMatch?.[1] || null;
-    const pid = pidMatch?.[1] || null;
-    const yearHint = yearMatch ? Number(yearMatch[1]) : null;
-
-    const selectedChapterText = $(
-      'select.selectpicker_chapter option[selected], select.c-selectpicker option[selected]',
-    )
-      .first()
-      .text()
-      .trim();
-    const episodeHint = /^\d{1,4}$/.test(selectedChapterText)
-      ? Number(selectedChapterText)
-      : null;
-
-    const preNorm = classifyAndNormalizeMedia({
-      rawTitle: rawTitre,
-      url: movieUrl,
-      yearHint,
-      episodeHint,
-    });
-    const episodeLang = normalizeLanguage(`${rawTitre} ${movieUrl}`);
-
-    const selectedHostLabel = $(
-      'select.host-select option[selected], select.selectpicker.host-select option[selected], select.host-select option',
-    )
-      .first()
-      .text()
-      .trim();
-
-    const hostSelectOptionCount = $(
-      'select.host-select option, select.selectpicker.host-select option',
-    ).filter((_, el) => {
-      const label = $(el).text().trim();
-      return Boolean(label) && !/choisir|select|aucun/i.test(label);
-    }).length;
-    const hasCfpButtons = $('button.cfp-menu-btn, button.cfp-item').length > 0;
-
     const lecteursMap = new Map<string, PlayerUpsertInput & { detail: string }>();
 
-    // 1. Sources Madara embarquées directement dans le script HTML (thisChapterSources)
-    const embeddedSources = extractMadaraChapterSources(html);
-    for (const srcItem of embeddedSources) {
-      if (!lecteursMap.has(srcItem.iframeUrl)) {
-        const playerInfo = normalizePlayerInfo({
-          rawServerLabel: srcItem.serverLabel,
-          rawItemLabel: srcItem.itemLabel,
-          urlIframe: srcItem.iframeUrl,
-          fallbackLang: episodeLang,
-        });
-        lecteursMap.set(srcItem.iframeUrl, {
-          nom_serveur: playerInfo.nom_serveur,
-          fournisseur: playerInfo.fournisseur,
-          langue: playerInfo.langue,
-          url_iframe: srcItem.iframeUrl,
-          statut: 'actif',
-          detail: 'Madara thisChapterSources',
-        });
-      }
-    }
+    // Extraire DOM & scripts dans un bloc isolé pour libérer html et Cheerio avant les appels réseau
+    let tmdbId: string | null = null;
+    let pid: string | null = null;
+    let preNorm!: ReturnType<typeof classifyAndNormalizeMedia>;
+    let hostSelectOptionCount = 0;
+    let hasCfpButtons = false;
+    let embeddedSources: ReturnType<typeof extractMadaraChapterSources> = [];
 
-    // 2. Iframes déjà présentes dans le DOM statique
-    $('iframe').each((_, el) => {
-      const rawSrc = ($(el).attr('src') || $(el).attr('data-src') || '').trim();
-      if (!rawSrc || rawSrc.startsWith('about:')) return;
-      const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
-      if (src.startsWith('http') && !isIgnoredIframeUrl(src) && !lecteursMap.has(src)) {
-        const playerInfo = normalizePlayerInfo({
-          rawServerLabel: selectedHostLabel ? 'Serveur 1' : 'Serveur DOM',
-          rawItemLabel: selectedHostLabel || undefined,
-          urlIframe: src,
-          fallbackLang: episodeLang,
-        });
-        lecteursMap.set(src, {
-          nom_serveur: playerInfo.nom_serveur,
-          fournisseur: playerInfo.fournisseur,
-          langue: playerInfo.langue,
-          url_iframe: src,
-          statut: 'actif',
-          detail: 'HTML initial',
-        });
+    {
+      const html = await resp.text();
+      const $ = cheerio.load(html);
+      const rawTitre =
+        $('h1').first().text().trim() ||
+        $('meta[property="og:title"]').attr('content')?.trim() ||
+        $('title').first().text().trim() ||
+        'Média sans titre';
+
+      const tmdbMatch = html.match(/tmdb\s*[=:]\s*["']?(\d{2,10})/i);
+      const pidMatch = html.match(/(?:pid|post_id)\s*[=:]\s*["']?(\d{1,10})/i);
+      const yearMatch = html.match(/year\s*[=:]\s*["']?((?:19|20)\d{2})/i);
+      tmdbId = tmdbMatch?.[1] || null;
+      pid = pidMatch?.[1] || null;
+      const yearHint = yearMatch ? Number(yearMatch[1]) : null;
+
+      const selectedChapterText = $(
+        'select.selectpicker_chapter option[selected], select.c-selectpicker option[selected]',
+      )
+        .first()
+        .text()
+        .trim();
+      const episodeHint = /^\d{1,4}$/.test(selectedChapterText)
+        ? Number(selectedChapterText)
+        : null;
+
+      preNorm = classifyAndNormalizeMedia({
+        rawTitle: rawTitre,
+        url: movieUrl,
+        yearHint,
+        episodeHint,
+      });
+      const episodeLang = normalizeLanguage(`${rawTitre} ${movieUrl}`);
+
+      const selectedHostLabel = $(
+        'select.host-select option[selected], select.selectpicker.host-select option[selected], select.host-select option',
+      )
+        .first()
+        .text()
+        .trim();
+
+      hostSelectOptionCount = $(
+        'select.host-select option, select.selectpicker.host-select option',
+      ).filter((_, el) => {
+        const label = $(el).text().trim();
+        return Boolean(label) && !/choisir|select|aucun/i.test(label);
+      }).length;
+      hasCfpButtons = $('button.cfp-menu-btn, button.cfp-item').length > 0;
+
+      // 1. Sources Madara embarquées directement dans le script HTML (thisChapterSources)
+      embeddedSources = extractMadaraChapterSources(html);
+      for (const srcItem of embeddedSources) {
+        if (!lecteursMap.has(srcItem.iframeUrl)) {
+          const playerInfo = normalizePlayerInfo({
+            rawServerLabel: srcItem.serverLabel,
+            rawItemLabel: srcItem.itemLabel,
+            urlIframe: srcItem.iframeUrl,
+            fallbackLang: episodeLang,
+          });
+          lecteursMap.set(srcItem.iframeUrl, {
+            nom_serveur: playerInfo.nom_serveur,
+            fournisseur: playerInfo.fournisseur,
+            langue: playerInfo.langue,
+            url_iframe: srcItem.iframeUrl,
+            statut: 'actif',
+            detail: 'Madara thisChapterSources',
+          });
+        }
       }
-    });
+
+      // 2. Iframes déjà présentes dans le DOM statique
+      $('iframe').each((_, el) => {
+        const rawSrc = ($(el).attr('src') || $(el).attr('data-src') || '').trim();
+        if (!rawSrc || rawSrc.startsWith('about:')) return;
+        const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
+        if (src.startsWith('http') && !isIgnoredIframeUrl(src) && !lecteursMap.has(src)) {
+          const playerInfo = normalizePlayerInfo({
+            rawServerLabel: selectedHostLabel ? 'Serveur 1' : 'Serveur DOM',
+            rawItemLabel: selectedHostLabel || undefined,
+            urlIframe: src,
+            fallbackLang: episodeLang,
+          });
+          lecteursMap.set(src, {
+            nom_serveur: playerInfo.nom_serveur,
+            fournisseur: playerInfo.fournisseur,
+            langue: playerInfo.langue,
+            url_iframe: src,
+            statut: 'actif',
+            detail: 'HTML initial',
+          });
+        }
+      });
+    }
 
     // 3. Tentative d'appel direct /wp-json/coflix/v1/resolve si TMDB/PID détectés
     let resolveApiCount = 0;
@@ -1658,6 +1668,15 @@ export class RobotOrchestrator {
     if (httpCandidate && (!httpCandidate.needsBrowserFallback || !preferPlaywright || !hasChromium)) {
       extracted = httpCandidate;
     } else if (preferPlaywright && hasChromium) {
+      if (process.env.RENDER && process.memoryUsage().rss > 245 * 1024 * 1024) {
+        this.db.checkpointWal();
+        await sleep(150);
+        if (process.memoryUsage().rss > 245 * 1024 * 1024) {
+          throw new Error(
+            'Mémoire Render limitée (512 Mo) : basculez le moteur sur « HTTP / API Rapide » pour éviter un arrêt 502.',
+          );
+        }
+      }
       const { browser, context } = await this.launchPlaywrightBrowser(new URL(safeUrl).origin);
       try {
         extracted = await this.extractMovieWithPlaywrightContext(context, safeUrl, verifyDeadLinks);
@@ -1836,6 +1855,15 @@ export class RobotOrchestrator {
           await closeFallbackBrowser();
         }
         if (!fallbackBrowser || !fallbackContext) {
+          if (process.env.RENDER && process.memoryUsage().rss > 235 * 1024 * 1024) {
+            this.db.checkpointWal();
+            await sleep(150);
+            if (process.memoryUsage().rss > 245 * 1024 * 1024) {
+              throw new Error(
+                'Mémoire Render saturée pour Chromium (512 Mo max) : passage recommandé en « HTTP / API Rapide ».',
+              );
+            }
+          }
           const launched = await this.launchPlaywrightBrowser();
           fallbackBrowser = launched.browser;
           fallbackContext = launched.context;

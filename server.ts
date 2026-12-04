@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { MovieStorage } from './src/server/db.ts';
@@ -10,6 +10,20 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 process.on('unhandledRejection', (reason) => {
   console.error('[MediaIndex] Promesse non gérée interceptée :', reason);
+});
+
+process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+  console.error('[MediaIndex] Exception non interceptée :', err);
+  const code = err?.code || '';
+  if (
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNABORTED' ||
+    code === 'ERR_STREAM_PREMATURE_CLOSE'
+  ) {
+    return;
+  }
 });
 
 async function startServer(): Promise<void> {
@@ -405,6 +419,16 @@ async function startServer(): Promise<void> {
       }
     });
   }
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[MediaIndex] Erreur route Express :', err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erreur interne du serveur',
+      });
+    }
+  });
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`MediaIndex server running on http://0.0.0.0:${PORT}`);

@@ -3,13 +3,14 @@ services:
     name: mediaindex-robots
     runtime: node
     plan: starter
-    buildCommand: npm install && npx playwright-core install chromium && npm run build
+    buildCommand: npm install --include=dev && npx playwright-core install chromium && npm run build
     startCommand: NODE_ENV=production node server.ts
+    healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: NODE_OPTIONS
-        value: --max-old-space-size=300
+        value: --max-old-space-size=220
       - key: SOURCE_BASE_URL
         sync: false
       - key: SOURCE_COOKIE

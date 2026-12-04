@@ -331,19 +331,35 @@ export function sanitizeServerCookie(rawCookie: string | undefined): string | nu
   return cleaned.length > 0 ? cleaned : null;
 }
 
+function decodeXmlText(raw: string): string {
+  return (raw || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .trim();
+}
+
 export function parseSitemapIndex(xmlText: string): string[] {
-  const $ = cheerio.load(xmlText, { xmlMode: true });
   const preferred: string[] = [];
   const vitrines: string[] = [];
   const fallback: string[] = [];
   const seen = new Set<string>();
 
-  $('sitemap > loc, sitemap loc').each((_, el) => {
-    const loc = $(el).text().trim();
-    if (!loc || seen.has(loc)) return;
+  const sitemapBlockRegex = /<(?:[a-z0-9_-]+:)?sitemap\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?sitemap>/gi;
+  const locRegex = /<(?:[a-z0-9_-]+:)?loc\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?loc>/i;
+
+  let match: RegExpExecArray | null;
+  while ((match = sitemapBlockRegex.exec(xmlText)) !== null) {
+    const locMatch = locRegex.exec(match[1]);
+    if (!locMatch) continue;
+    const loc = decodeXmlText(locMatch[1]);
+    if (!loc || seen.has(loc)) continue;
     seen.add(loc);
     const lower = loc.toLowerCase();
-    if (SITEMAP_DENY_TOKENS.some((deny) => lower.includes(deny))) return;
+    if (SITEMAP_DENY_TOKENS.some((deny) => lower.includes(deny))) continue;
     if (SITEMAP_ALLOW_TOKENS.some((allow) => lower.includes(allow))) {
       preferred.push(loc);
     } else if (SERIES_VITRINE_SITEMAP_TOKENS.some((v) => lower.includes(v))) {
@@ -351,7 +367,7 @@ export function parseSitemapIndex(xmlText: string): string[] {
     } else {
       fallback.push(loc);
     }
-  });
+  }
 
   if (preferred.length > 0) return preferred;
   if (vitrines.length > 0) return vitrines;
@@ -359,21 +375,29 @@ export function parseSitemapIndex(xmlText: string): string[] {
 }
 
 export function parseMovieSitemap(xmlText: string): SitemapEntry[] {
-  const $ = cheerio.load(xmlText, { xmlMode: true });
   const entries: SitemapEntry[] = [];
   const seen = new Set<string>();
 
-  $('url').each((_, el) => {
-    const loc = $(el).find('loc').first().text().trim();
-    if (!loc || seen.has(loc)) return;
-    if (!isExtractableMediaUrl(loc)) return;
-    const lastmodRaw = $(el).find('lastmod').first().text().trim();
+  const urlBlockRegex = /<(?:[a-z0-9_-]+:)?url\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?url>/gi;
+  const locRegex = /<(?:[a-z0-9_-]+:)?loc\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?loc>/i;
+  const lastmodRegex = /<(?:[a-z0-9_-]+:)?lastmod\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?lastmod>/i;
+
+  let match: RegExpExecArray | null;
+  while ((match = urlBlockRegex.exec(xmlText)) !== null) {
+    const block = match[1];
+    const locMatch = locRegex.exec(block);
+    if (!locMatch) continue;
+    const loc = decodeXmlText(locMatch[1]);
+    if (!loc || seen.has(loc)) continue;
+    if (!isExtractableMediaUrl(loc)) continue;
+    const lastmodMatch = lastmodRegex.exec(block);
+    const lastmodRaw = lastmodMatch ? decodeXmlText(lastmodMatch[1]) : '';
     seen.add(loc);
     entries.push({
       url: loc,
       lastmod: lastmodRaw || null,
     });
-  });
+  }
 
   return entries;
 }

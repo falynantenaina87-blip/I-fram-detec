@@ -139,6 +139,7 @@ export class MovieStorage {
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA wal_autocheckpoint = 500;');
+    this.db.exec('PRAGMA cache_size = -8000;');
 
     const rawUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
     const rawKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -588,12 +589,15 @@ export class MovieStorage {
       const [filmsResp, lectResp, activeResp] = await Promise.all([
         fetch(`${this.supabaseUrl}/rest/v1/films?select=id&limit=1`, {
           headers: this.supabaseHeaders('count=exact'),
+          signal: AbortSignal.timeout(15000),
         }),
         fetch(`${this.supabaseUrl}/rest/v1/lecteurs?select=id&limit=1`, {
           headers: this.supabaseHeaders('count=exact'),
+          signal: AbortSignal.timeout(15000),
         }),
         fetch(`${this.supabaseUrl}/rest/v1/lecteurs?select=id&statut=eq.actif&limit=1`, {
           headers: this.supabaseHeaders('count=exact'),
+          signal: AbortSignal.timeout(15000),
         }),
       ]);
 
@@ -691,9 +695,11 @@ export class MovieStorage {
       const [filmsCountResp, lectCountResp] = await Promise.all([
         fetch(`${this.supabaseUrl}/rest/v1/films?select=id&limit=1`, {
           headers: { ...this.supabaseHeaders(), Prefer: 'count=exact', Range: '0-0' },
+          signal: AbortSignal.timeout(15000),
         }).catch(() => null),
         fetch(`${this.supabaseUrl}/rest/v1/lecteurs?select=id&limit=1`, {
           headers: { ...this.supabaseHeaders(), Prefer: 'count=exact', Range: '0-0' },
+          signal: AbortSignal.timeout(15000),
         }).catch(() => null),
       ]);
       const estFilms = filmsCountResp?.ok ? this.parseExactCount(filmsCountResp) : 0;
@@ -733,7 +739,7 @@ export class MovieStorage {
         const offset = page * pageSize;
         const resp = await fetch(
           `${this.supabaseUrl}/rest/v1/films?select=id,media_type,titre,titre_serie,saison,episode,code_episode,annee,slug,cle_tri,tmdb_id,url_source,lastmod,date_ajout&order=id.asc&limit=${pageSize}&offset=${offset}`,
-          { headers: this.supabaseHeaders() },
+          { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(20000) },
         );
         if (!resp.ok) {
           if (offset === 0) {
@@ -831,6 +837,7 @@ export class MovieStorage {
         }
       }
 
+      this.checkpointWal();
       this.hydrationPhase = 'lecteurs';
       const lectUpsertStmt = this.db.prepare(`
         INSERT INTO lecteurs (film_id, nom_serveur, fournisseur, langue, url_iframe, statut, date_verification)
@@ -847,7 +854,7 @@ export class MovieStorage {
         const offset = page * pageSize;
         const resp = await fetch(
           `${this.supabaseUrl}/rest/v1/lecteurs?select=film_id,nom_serveur,fournisseur,langue,url_iframe,statut,date_verification&order=id.asc&limit=${pageSize}&offset=${offset}`,
-          { headers: this.supabaseHeaders() },
+          { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(20000) },
         );
         if (!resp.ok) {
           break;
@@ -913,12 +920,13 @@ export class MovieStorage {
         }
       }
 
+      this.checkpointWal();
       this.hydrationPhase = 'sitemap';
       // Restauration optionnelle du cache sitemap depuis Supabase (si les tables existent)
       try {
         const metaResp = await fetch(
           `${this.supabaseUrl}/rest/v1/sitemap_meta?id=eq.1&select=sub_sitemaps_count,last_discovered_at&limit=1`,
-          { headers: this.supabaseHeaders() },
+          { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
         );
         if (metaResp.ok) {
           const metaRows = (await metaResp.json().catch(() => [])) as Array<{
@@ -935,7 +943,7 @@ export class MovieStorage {
             const offset = page * pageSize;
             const smResp = await fetch(
               `${this.supabaseUrl}/rest/v1/sitemap_entries?select=url,lastmod&order=url.asc&limit=${pageSize}&offset=${offset}`,
-              { headers: this.supabaseHeaders() },
+              { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(20000) },
             );
             if (!smResp.ok) break;
             const smBatch = (await smResp.json().catch(() => [])) as Array<{
@@ -2480,6 +2488,7 @@ export class MovieStorage {
             last_discovered_at: lastDiscoveredAt,
           },
         ]),
+        signal: AbortSignal.timeout(15000),
       });
       if (!metaResp.ok) {
         const body = await metaResp.text().catch(() => '');
@@ -2503,6 +2512,7 @@ export class MovieStorage {
           method: 'POST',
           headers: upsertHeaders,
           body: JSON.stringify(slice),
+          signal: AbortSignal.timeout(20000),
         });
         if (!resp.ok) {
           const body = await resp.text().catch(() => '');
