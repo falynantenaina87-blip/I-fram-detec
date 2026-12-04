@@ -8,6 +8,7 @@ import {
   extractIframeFromPayload,
   extractMadaraChapterSources,
   extractResolveParamsFromUrl,
+  extractScriptIframeCandidates,
   extractTmdbIdFromUrl,
   isContainerIframeUrl,
   isExtractableMediaUrl,
@@ -541,6 +542,53 @@ test('classifyAndNormalizeMedia strips trailing space-separated episode numbers 
   assert.equal(narutoEp.titre_serie, 'Naruto');
   assert.equal(narutoEp.code_episode, 'S01E01');
   assert.equal(narutoEp.titre, 'Naruto — S01E01');
+
+  const shortEpSlug = classifyAndNormalizeMedia({
+    rawTitle: 'Naruto',
+    url: 'https://voiranime.example.test/anime/naruto/005-vostfr/',
+  });
+  assert.equal(shortEpSlug.media_type, 'anime');
+  assert.equal(shortEpSlug.code_episode, 'S01E05');
+
+  const dupSlug = classifyAndNormalizeMedia({
+    rawTitle: 'Naruto Shippuden',
+    url: 'https://voiranime.example.test/anime/naruto-shippuden/naruto-shippuden-175-vf-2/',
+  });
+  assert.equal(dupSlug.media_type, 'anime');
+  assert.equal(dupSlug.code_episode, 'S01E175');
+
+  const pureNumSlug = classifyAndNormalizeMedia({
+    rawTitle: 'One Piece',
+    url: 'https://voiranime.example.test/anime/one-piece/1085/',
+  });
+  assert.equal(pureNumSlug.media_type, 'anime');
+  assert.equal(pureNumSlug.code_episode, 'S01E1085');
 });
 
+test('extractMadaraChapterSources handles objects without semicolons and extractScriptIframeCandidates finds inline script iframes', () => {
+  const noSemiHtml = `
+    <script>
+      var thisChapterSources = {
+        "LECTEUR 1": "<iframe src=\\"https://cdn1.example.test/e/nosemi?p={1}\\"></iframe>"
+      }
+      var nextThing = 42;
+    </script>
+  `;
+  assert.deepEqual(extractMadaraChapterSources(noSemiHtml), [
+    {
+      serverLabel: 'Serveur 1',
+      itemLabel: 'LECTEUR 1',
+      iframeUrl: 'https://cdn1.example.test/e/nosemi?p={1}',
+    },
+  ]);
+
+  const customScriptHtml = `
+    <script>
+      const myPlayers = ["<iframe data-src=\\"https:\\/\\/cdn2.example.test\\/e\\/custom1\\"></iframe>"];
+    </script>
+  `;
+  assert.deepEqual(extractScriptIframeCandidates(customScriptHtml), [
+    'https://cdn2.example.test/e/custom1',
+  ]);
+});
 

@@ -164,6 +164,7 @@ const LANG_REGEX = /\b(VOSTFR|SUBFRENCH|VOST|TRUEFRENCH|FRENCH|VFQ|VFF|VF|MULTI|
 
 const EPISODE_CHAPTER_SITEMAP_TOKENS = [
   'wp-manga-chapters-sitemap',
+  'wp-manga-chapters',
   'chapters-sitemap',
   'chapter-sitemap',
   'episodes-sitemap',
@@ -566,13 +567,13 @@ export function classifyAndNormalizeMedia(params: {
     const urlSxEy = urlLower.match(/[-_/]s(\d{1,2})e(\d{1,4})(?:[-_/]|$)/i);
     const urlSaisonEp = urlLower.match(/saison-(\d{1,2})[-_/]episode-(\d{1,4})/i);
     const urlEpOnly = urlLower.match(/[-_/]episode-(\d{1,4})(?:[-_/]|$)/i);
-    // Format Madara / Voiranime : /anime/<serie>/<ep>-01-vostfr/ ou .../one-piece-1085-vo/
+    // Format Madara / Voiranime : /anime/<serie>/<ep>-01-vostfr/, /anime/<serie>/001-vostfr/, /anime/<serie>/naruto-001-vostfr-2/, /anime/<serie>/1085/
     const urlMadaraWithLang = lastSegment.match(
-      /-(\d{1,4})-(?:vostfr|vost|subfrench|truefrench|french|vfq|vff|vf|vo|multi)$/i,
+      /(?:^|-)(\d{1,4})-(?:vostfr|vost|subfrench|truefrench|french|vfq|vff|vf|vo|multi)(?:-\d+)?$/i,
     );
     const urlMadaraNestedNum =
       pathSegments.length >= 3 && (pathSegments[0] === 'anime' || pathSegments[0] === 'animes' || pathSegments[0] === 'serie' || pathSegments[0] === 'series')
-        ? lastSegment.match(/-(\d{1,4})$/)
+        ? lastSegment.match(/(?:^|-)(\d{1,4})$/)
         : null;
 
     if (urlSxEy) {
@@ -675,6 +676,16 @@ export function classifyAndNormalizeMedia(params: {
     .replace(/[-–—:|·\s]+$/, '')
     .replace(/\s+/g, ' ')
     .trim();
+
+  if (episode !== null) {
+    const trailingSpaceEpMatch = baseTitle.match(/^(.*\S)\s+(\d{1,4})$/);
+    if (trailingSpaceEpMatch && Number(trailingSpaceEpMatch[2]) === episode) {
+      const candidatePrefix = trailingSpaceEpMatch[1].trim();
+      if (candidatePrefix.length >= 2) {
+        baseTitle = candidatePrefix;
+      }
+    }
+  }
 
   if (episode !== null) {
     const trailingSpaceEpMatch = baseTitle.match(/^(.*\S)\s+(\d{1,4})$/);
@@ -933,17 +944,53 @@ function addMadaraSourceCandidate(
   });
 }
 
+function extractBalancedBracedObject(text: string, openBraceIdx: number): string | null {
+  if (text[openBraceIdx] !== '{') return null;
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  for (let i = openBraceIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(openBraceIdx, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
 export function extractMadaraChapterSources(html: string): MadaraChapterSourceItem[] {
   const sourceHtml = html || '';
   const results: MadaraChapterSourceItem[] = [];
   const seenUrls = new Set<string>();
 
   // 1. Blocs objet complets : var/let/const/window. thisChapterSources / chapterSources / chapter_sources = {...}
-  const objBlockRegex =
-    /(?:var|let|const|window\.)?\s*(?:thisChapterSources|chapterSources|chapter_sources)\s*=\s*(\{[\s\S]*?\})\s*(?:;|<\/script>|$)/gi;
-  let blockMatch: RegExpExecArray | null;
-  while ((blockMatch = objBlockRegex.exec(sourceHtml)) !== null) {
-    const objLiteral = blockMatch[1];
+  const objAssignStartRegex =
+    /(?:var|let|const|window\.)?\s*(?:thisChapterSources|chapterSources|chapter_sources)\s*=\s*\{/gi;
+  let startMatch: RegExpExecArray | null;
+  while ((startMatch = objAssignStartRegex.exec(sourceHtml)) !== null) {
+    const openIdx = startMatch.index + startMatch[0].length - 1;
+    const objLiteral = extractBalancedBracedObject(sourceHtml, openIdx);
+    if (!objLiteral) continue;
+
     let parsedObj: Record<string, unknown> | null = null;
     try {
       parsedObj = JSON.parse(objLiteral) as Record<string, unknown>;
@@ -1000,6 +1047,33 @@ export function extractMadaraChapterSources(html: string): MadaraChapterSourceIt
   }
 
   return results;
+}
+
+export function extractScriptIframeCandidates(html: string): string[] {
+  const sourceHtml = html || '';
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const scriptRegex = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  let scriptMatch: RegExpExecArray | null;
+  while ((scriptMatch = scriptRegex.exec(sourceHtml)) !== null) {
+    const scriptBody = scriptMatch[1]
+      .replace(/\\"/g, '"')
+      .replace(/\\'/g, "'")
+      .replace(/\\\//g, '/');
+    if (!scriptBody.toLowerCase().includes('<iframe')) continue;
+    const iframeTagRegex = /<iframe\b[^>]*\b(?:src|data-src|data-lazy-src|data-litespeed-src)\s*=\s*(['"])([^'"]+)\1/gi;
+    let ifrMatch: RegExpExecArray | null;
+    while ((ifrMatch = iframeTagRegex.exec(scriptBody)) !== null) {
+      const raw = ifrMatch[2].trim();
+      if (!raw || raw.startsWith('about:')) continue;
+      const normalized = raw.startsWith('//') ? `https:${raw}` : raw;
+      if (normalized.startsWith('http') && !isIgnoredIframeUrl(normalized) && !seen.has(normalized)) {
+        seen.add(normalized);
+        urls.push(normalized);
+      }
+    }
+  }
+  return urls;
 }
 
 export function evaluateDeadLinkResponse(statusCode: number, bodyText: string): DeadLinkResult {

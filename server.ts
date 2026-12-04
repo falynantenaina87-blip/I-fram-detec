@@ -503,6 +503,18 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/robots/reanalyze-all', (_req: Request, res: Response) => {
+    try {
+      orchestrator.triggerFullReanalysisFromScratch();
+      res.json({ ok: true, status: orchestrator.getStatusSnapshot() });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Un robot est déjà actif',
+      });
+    }
+  });
+
   app.get('/api/notifications', (_req: Request, res: Response) => {
     res.json({ notifications: storage.listNotifications(30) });
   });

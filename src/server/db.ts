@@ -479,6 +479,7 @@ export class MovieStorage {
       url: urlSource,
       mediaHint: metadata?.media_type ?? null,
       yearHint: metadata?.annee ?? null,
+      episodeHint: metadata?.episode ?? null,
     });
 
     const media_type: MediaType = metadata?.media_type ?? computed.media_type;
@@ -1375,6 +1376,7 @@ export class MovieStorage {
         url: item.urlSource,
         mediaHint: item.metadata?.media_type ?? null,
         yearHint: item.metadata?.annee ?? null,
+        episodeHint: item.metadata?.episode ?? null,
       });
       return {
         media_type: item.metadata?.media_type ?? norm.media_type,
@@ -1396,13 +1398,39 @@ export class MovieStorage {
       };
     });
 
+    const postWithRetry = async (url: string, headers: Record<string, string>, body: string): Promise<Response> => {
+      const backoffMs = [400, 1200];
+      let lastResp: Response | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt <= backoffMs.length; attempt += 1) {
+        try {
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers,
+            body,
+            signal: AbortSignal.timeout(20000),
+          });
+          if (resp.ok) return resp;
+          lastResp = resp;
+          const retryable = resp.status === 408 || resp.status === 429 || resp.status >= 500;
+          if (!retryable) return resp;
+        } catch (err) {
+          lastErr = err;
+        }
+        if (attempt < backoffMs.length) {
+          await new Promise((r) => setTimeout(r, backoffMs[attempt]));
+        }
+      }
+      if (lastResp) return lastResp;
+      throw lastErr instanceof Error ? lastErr : new Error('Erreur réseau Supabase batch');
+    };
+
     try {
-      const filmResp = await fetch(`${this.supabaseUrl}/rest/v1/films?on_conflict=url_source`, {
-        method: 'POST',
-        headers: upsertHeaders,
-        body: JSON.stringify(filmPayloads),
-        signal: AbortSignal.timeout(15000),
-      });
+      const filmResp = await postWithRetry(
+        `${this.supabaseUrl}/rest/v1/films?on_conflict=url_source`,
+        upsertHeaders,
+        JSON.stringify(filmPayloads),
+      );
 
       if (!filmResp.ok) {
         const errBody = await filmResp.text().catch(() => '');
@@ -1421,6 +1449,31 @@ export class MovieStorage {
       for (const rf of returnedFilms) {
         if (rf?.id && rf?.url_source) {
           remoteIdByUrl.set(rf.url_source, rf.id);
+        }
+      }
+
+      const missingUrls = items
+        .map((i) => i.urlSource)
+        .filter((u) => Boolean(u) && !remoteIdByUrl.has(u));
+      if (missingUrls.length > 0) {
+        for (let i = 0; i < missingUrls.length; i += 25) {
+          const slice = missingUrls.slice(i, i + 25);
+          const inList = slice.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
+          const lookupResp = await fetch(
+            `${this.supabaseUrl}/rest/v1/films?url_source=in.(${encodeURIComponent(inList)})&select=id,url_source`,
+            { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
+          ).catch(() => null);
+          if (lookupResp?.ok) {
+            const lookupRows = (await lookupResp.json().catch(() => [])) as Array<{
+              id: number;
+              url_source: string;
+            }>;
+            for (const rf of lookupRows) {
+              if (rf?.id && rf?.url_source) {
+                remoteIdByUrl.set(rf.url_source, rf.id);
+              }
+            }
+          }
         }
       }
 
@@ -1476,14 +1529,10 @@ export class MovieStorage {
       const lectChunkSize = 500;
       for (let i = 0; i < lectPayload.length; i += lectChunkSize) {
         const slice = lectPayload.slice(i, i + lectChunkSize);
-        const lectResp = await fetch(
+        const lectResp = await postWithRetry(
           `${this.supabaseUrl}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`,
-          {
-            method: 'POST',
-            headers: upsertMinimalHeaders,
-            body: JSON.stringify(slice),
-            signal: AbortSignal.timeout(15000),
-          },
+          upsertMinimalHeaders,
+          JSON.stringify(slice),
         );
         if (!lectResp.ok) {
           const errBody = await lectResp.text().catch(() => '');

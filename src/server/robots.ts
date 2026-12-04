@@ -18,6 +18,7 @@ import {
   extractIframeFromPayload,
   extractMadaraChapterSources,
   extractResolveParamsFromUrl,
+  extractScriptIframeCandidates,
   isContainerIframeUrl,
   isIgnoredIframeUrl,
   normalizeBaseUrl,
@@ -35,7 +36,7 @@ import {
   type SitemapEntry,
 } from './parser.ts';
 
-export const REANALYZE_DEPLOY_EPOCH_ISO = '2026-12-04T10:59:00.000Z';
+export const REANALYZE_DEPLOY_EPOCH_ISO = '2026-12-04T14:51:00.000Z';
 
 const USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -832,10 +833,13 @@ export class RobotOrchestrator {
         }
 
         // Passe de récupération séquentielle pour garantir 0 sous-sitemap perdu sur 429/503/timeout
+        const permanentlyFailed: string[] = [];
         if (failedSubSitemaps.length > 0) {
           this.addLog(`Passe de récupération séquentielle sur ${failedSubSitemaps.length} sous-sitemap(s)...`);
-          const permanentlyFailed: string[] = [];
-          for (const retryUrl of failedSubSitemaps) {
+          const retryQueue = [...failedSubSitemaps];
+          const seenRetry = new Set<string>(retryQueue);
+          for (let rIdx = 0; rIdx < retryQueue.length; rIdx += 1) {
+            const retryUrl = retryQueue[rIdx];
             await sleep(1000);
             const recovered = await this.fetchSitemapWithRetry(retryUrl, baseUrl, 2);
             if (!recovered.xml) {
@@ -843,6 +847,13 @@ export class RobotOrchestrator {
               this.errors += 1;
               this.addLog(`  ✗ Abandon définitif (${recovered.errMsg}) : ${retryUrl}`);
               continue;
+            }
+            const nestedFromRecovered = parseSitemapIndex(recovered.xml);
+            for (const childUrl of nestedFromRecovered) {
+              if (retryQueue.length < MAX_SUB_SITEMAPS && !seenRetry.has(childUrl)) {
+                seenRetry.add(childUrl);
+                retryQueue.push(childUrl);
+              }
             }
             const parsedUrls = parseMovieSitemap(recovered.xml);
             for (const entry of parsedUrls) {
@@ -858,6 +869,11 @@ export class RobotOrchestrator {
               `⚠ Attention : ${permanentlyFailed.length} sous-sitemap(s) sur ${queue.length} restent inaccessibles.`,
             );
           }
+        }
+        if (rawEntries.length === 0 && permanentlyFailed.length > 0) {
+          throw new Error(
+            `Impossible de récupérer les sous-sitemaps (${permanentlyFailed.length} échec(s) définitif(s)).`,
+          );
         }
       }
 
@@ -958,6 +974,7 @@ export class RobotOrchestrator {
     let hasCfpButtons = false;
     let embeddedSources: ReturnType<typeof extractMadaraChapterSources> = [];
     let episodeLang = 'Inconnue';
+    let scriptIframeCandidates: string[] = [];
     const containerIframes: Array<{ url: string; hostLabel: string }> = [];
     const hostSelectRedirects: Array<{ url: string; label: string }> = [];
     const hostSelectQueryValues: Array<{ value: string; label: string }> = [];
@@ -1102,6 +1119,7 @@ export class RobotOrchestrator {
             $n(ifr).attr('src') ||
             $n(ifr).attr('data-src') ||
             $n(ifr).attr('data-lazy-src') ||
+            $n(ifr).attr('data-litespeed-src') ||
             '';
           registerStaticIframe(rawSrc, 'HTML noscript');
         });
@@ -1155,6 +1173,10 @@ export class RobotOrchestrator {
           }
         },
       );
+
+      if (lecteursMap.size === 0) {
+        scriptIframeCandidates = extractScriptIframeCandidates(html);
+      }
     }
 
     // 2c. Déballage HTTP léger des iframes conteneurs (/embed.php, /video.php) pour récupérer la vraie iframe finale
@@ -1387,6 +1409,26 @@ export class RobotOrchestrator {
           }),
         );
       }
+    }
+
+    // 3c. Fallback final : balises <iframe src="..."> embarquées dans n'importe quel <script>
+    if (lecteursMap.size === 0 && scriptIframeCandidates.length > 0) {
+      scriptIframeCandidates.forEach((src, idx) => {
+        if (isContainerIframeUrl(src) || lecteursMap.has(src)) return;
+        const playerInfo = normalizePlayerInfo({
+          rawServerLabel: `Serveur ${idx + 1}`,
+          urlIframe: src,
+          fallbackLang: episodeLang,
+        });
+        lecteursMap.set(src, {
+          nom_serveur: playerInfo.nom_serveur,
+          fournisseur: playerInfo.fournisseur,
+          langue: playerInfo.langue,
+          url_iframe: src,
+          statut: 'actif',
+          detail: 'Script HTML iframe',
+        });
+      });
     }
 
     const lecteurs = sortLecteursDeterministically(Array.from(lecteursMap.values()));
@@ -2642,6 +2684,9 @@ export class RobotOrchestrator {
             if (this.stopRequested) {
               this.status = 'stopped';
               break;
+            }
+            while (cursor < pendingEntries.length && preflightSkippedIndices.has(cursor)) {
+              cursor += 1;
             }
             while (cursor < pendingEntries.length && preflightSkippedIndices.has(cursor)) {
               cursor += 1;
