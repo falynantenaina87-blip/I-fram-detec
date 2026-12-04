@@ -19,6 +19,7 @@ import {
   parseCookiesForOrigin,
   parseMovieSitemap,
   parseSitemapIndex,
+  parseUtcTimestampMs,
   sanitizeServerCookie,
   sortLecteursDeterministically,
   validatePublicHttpUrl,
@@ -69,6 +70,23 @@ test('parseSitemapIndex prioritizes wp-manga-chapters-sitemap* over wp-manga-sit
   assert.deepEqual(parseSitemapIndex(xml), [
     'https://voiranime.example.test/wp-manga-chapters-sitemap1.xml',
     'https://voiranime.example.test/wp-manga-chapters-sitemap100.xml',
+  ]);
+});
+
+test('parseSitemapIndex keeps custom fallback media sitemaps and wp-sitemap-posts while excluding taxonomies/pages', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap><loc>https://source.example.test/movies-sitemap1.xml</loc></sitemap>
+      <sitemap><loc>https://source.example.test/custom-catalog-sitemap.xml</loc></sitemap>
+      <sitemap><loc>https://source.example.test/wp-sitemap-posts-post-1.xml</loc></sitemap>
+      <sitemap><loc>https://source.example.test/wp-sitemap-posts-page-1.xml</loc></sitemap>
+      <sitemap><loc>https://source.example.test/wp-sitemap-taxonomies-category-1.xml</loc></sitemap>
+    </sitemapindex>`;
+
+  assert.deepEqual(parseSitemapIndex(xml), [
+    'https://source.example.test/movies-sitemap1.xml',
+    'https://source.example.test/wp-sitemap-posts-post-1.xml',
+    'https://source.example.test/custom-catalog-sitemap.xml',
   ]);
 });
 
@@ -452,4 +470,77 @@ test('normalizeWorkerConcurrency caps playwright to 2 tabs and http to 1..8 work
   assert.equal(normalizeWorkerConcurrency(4, 'playwright'), 2);
   assert.equal(normalizeWorkerConcurrency(1, 'playwright'), 1);
 });
+
+test('extractMadaraChapterSources handles single-quoted JS objects, incremental assignments, and atob embeds', () => {
+  const mixedJsHtml = `
+    <html><body>
+      <script>
+        let chapterSources = {
+          'LECTEUR ALPHA': '<iframe src="https://cdn-alpha.example.test/e/1"></iframe>',
+        };
+        thisChapterSources["LECTEUR BETA"] = "<iframe data-litespeed-src=\\"https://cdn-beta.example.test/e/2\\"></iframe>";
+      </script>
+    </body></html>
+  `;
+  assert.deepEqual(extractMadaraChapterSources(mixedJsHtml), [
+    {
+      serverLabel: 'Serveur 1',
+      itemLabel: 'LECTEUR ALPHA',
+      iframeUrl: 'https://cdn-alpha.example.test/e/1',
+    },
+    {
+      serverLabel: 'Serveur 2',
+      itemLabel: 'LECTEUR BETA',
+      iframeUrl: 'https://cdn-beta.example.test/e/2',
+    },
+  ]);
+
+  const b64Iframe = Buffer.from('<iframe src="https://cdn-b64.example.test/e/99"></iframe>', 'utf8').toString('base64');
+  const b64Html = `<script>document.write(atob('${b64Iframe}'));</script>`;
+  assert.deepEqual(extractMadaraChapterSources(b64Html), [
+    {
+      serverLabel: 'Serveur 1',
+      itemLabel: 'Lecteur JS',
+      iframeUrl: 'https://cdn-b64.example.test/e/99',
+    },
+  ]);
+});
+
+test('extractIframeFromPayload normalizes escaped slashes and supports data-litespeed-src and embed', () => {
+  assert.equal(
+    extractIframeFromPayload('<iframe src="https:\\/\\/cdn.example.test\\/e\\/escaped"><\\/iframe>'),
+    'https://cdn.example.test/e/escaped',
+  );
+  assert.equal(
+    extractIframeFromPayload('<iframe data-litespeed-src="//cdn.example.test/e/lazy"></iframe>'),
+    'https://cdn.example.test/e/lazy',
+  );
+  assert.equal(
+    extractIframeFromPayload('<embed src="https://cdn.example.test/e/flash" />'),
+    'https://cdn.example.test/e/flash',
+  );
+});
+
+test('parseUtcTimestampMs parses both space-separated UTC and ISO-8601 TIMESTAMPTZ strings accurately', () => {
+  const spaceUtc = parseUtcTimestampMs('2026-12-04 10:59:00');
+  const isoUtc = parseUtcTimestampMs('2026-12-04T10:59:00.000Z');
+  const tzOffset = parseUtcTimestampMs('2026-12-04T11:59:00+01:00');
+  assert.ok(spaceUtc !== null && isoUtc !== null && tzOffset !== null);
+  assert.equal(spaceUtc, isoUtc);
+  assert.equal(tzOffset, isoUtc);
+  assert.equal(parseUtcTimestampMs(''), null);
+  assert.equal(parseUtcTimestampMs(null), null);
+});
+
+test('classifyAndNormalizeMedia strips trailing space-separated episode numbers like Naruto 001 VOSTFR', () => {
+  const narutoEp = classifyAndNormalizeMedia({
+    rawTitle: 'Naruto 001 VOSTFR',
+    url: 'https://voiranime.example.test/anime/naruto/naruto-001-vostfr/',
+  });
+  assert.equal(narutoEp.media_type, 'anime');
+  assert.equal(narutoEp.titre_serie, 'Naruto');
+  assert.equal(narutoEp.code_episode, 'S01E01');
+  assert.equal(narutoEp.titre, 'Naruto — S01E01');
+});
+
 

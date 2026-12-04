@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import * as cheerio from 'cheerio';
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright-core';
 import type {
@@ -26,12 +27,15 @@ import {
   parseCookiesForOrigin,
   parseMovieSitemap,
   parseSitemapIndex,
+  parseUtcTimestampMs,
   sanitizeServerCookie,
   sortLecteursDeterministically,
   validatePublicHttpUrl,
   type MediaType,
   type SitemapEntry,
 } from './parser.ts';
+
+export const REANALYZE_DEPLOY_EPOCH_ISO = '2026-12-04T10:59:00.000Z';
 
 const USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -57,6 +61,7 @@ export interface BatchScrapeOptions {
   delayMinSec: number;
   delayMaxSec: number;
   autoPreflight?: boolean;
+  minVerifiedAfterIso?: string | null;
 }
 
 export interface PreflightTestSnapshot {
@@ -428,7 +433,7 @@ export class RobotOrchestrator {
       this.cachedPendingCheckedAt = Date.now();
       return 0;
     }
-    const knownLastmod = this.db.getUrlLastmodMap();
+    const knownLastmod = this.db.getUrlLastmodMap(REANALYZE_DEPLOY_EPOCH_ISO);
     let pendingUpdateCount = 0;
     for (const entry of this.discoveredEntries) {
       const storedLastmod = knownLastmod.get(entry.url);
@@ -581,6 +586,56 @@ export class RobotOrchestrator {
     }
   }
 
+  private async readXmlResponseText(resp: globalThis.Response): Promise<string> {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+      try {
+        return gunzipSync(buf).toString('utf8');
+      } catch {
+        // Fallback texte brut si gzip invalide
+      }
+    }
+    return buf.toString('utf8');
+  }
+
+  private async fetchSitemapWithRetry(
+    smUrl: string,
+    referer: string,
+    maxAttempts = 3,
+  ): Promise<{ xml: string | null; errMsg: string | null }> {
+    const backoffMs = [500, 1500, 3000];
+    let lastErr: string | null = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const resp = await fetch(smUrl, {
+          headers: this.buildHeaders(referer),
+          signal: AbortSignal.timeout(25000),
+        });
+        if (resp.ok) {
+          const xml = await this.readXmlResponseText(resp);
+          return { xml, errMsg: null };
+        }
+        lastErr = `HTTP ${resp.status}`;
+        const retryable =
+          resp.status === 408 ||
+          resp.status === 429 ||
+          resp.status === 500 ||
+          resp.status === 502 ||
+          resp.status === 503 ||
+          resp.status === 504;
+        if (!retryable) {
+          return { xml: null, errMsg: lastErr };
+        }
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : 'Erreur réseau';
+      }
+      if (attempt < maxAttempts - 1) {
+        await sleep(backoffMs[Math.min(attempt, backoffMs.length - 1)]);
+      }
+    }
+    return { xml: null, errMsg: lastErr || 'Échec inconnu' };
+  }
+
   // -------------------------------------------------------------------------
   // ROBOT 1 : DÉCOUVERTE SITEMAP XML (INDEX OU DIRECT)
   // -------------------------------------------------------------------------
@@ -621,17 +676,13 @@ export class RobotOrchestrator {
         this.currentUrl = candidate;
         try {
           const safeCandidate = validatePublicHttpUrl(candidate, sourceHost);
-          const resp = await fetch(safeCandidate, {
-            headers: this.buildHeaders(baseUrl),
-            signal: AbortSignal.timeout(20000),
-          });
-          if (!resp.ok) {
-            lastHttpError = `HTTP ${resp.status} sur ${candidate}`;
+          const fetched = await this.fetchSitemapWithRetry(safeCandidate, baseUrl, 2);
+          if (!fetched.xml) {
+            lastHttpError = `${fetched.errMsg || 'Erreur'} sur ${candidate}`;
             continue;
           }
-          const xml = await resp.text();
-          const parsedSubs = parseSitemapIndex(xml);
-          const parsedDirect = parseMovieSitemap(xml);
+          const parsedSubs = parseSitemapIndex(fetched.xml);
+          const parsedDirect = parseMovieSitemap(fetched.xml);
           if (parsedSubs.length > 0 || parsedDirect.length > 0) {
             subSitemaps = parsedSubs;
             directEntries = parsedDirect;
@@ -658,13 +709,9 @@ export class RobotOrchestrator {
       if (matchedEntrypoint === `${baseUrl}/sitemap_index.xml`) {
         try {
           const recentUrl = validatePublicHttpUrl(`${baseUrl}/sitemap.xml`, sourceHost);
-          const recentResp = await fetch(recentUrl, {
-            headers: this.buildHeaders(baseUrl),
-            signal: AbortSignal.timeout(20000),
-          });
-          if (recentResp.ok) {
-            const recentXml = await recentResp.text();
-            const recentParsed = parseMovieSitemap(recentXml);
+          const recentFetched = await this.fetchSitemapWithRetry(recentUrl, baseUrl, 2);
+          if (recentFetched.xml) {
+            const recentParsed = parseMovieSitemap(recentFetched.xml);
             for (const entry of recentParsed) {
               if (!seenUrls.has(entry.url)) {
                 seenUrls.add(entry.url);
@@ -697,45 +744,65 @@ export class RobotOrchestrator {
         this.addLog(`  ↳ Sitemap direct : ${directEntries.length} fiche(s) trouvée(s)`);
       }
 
+      const failedSubSitemaps: string[] = [];
       if (subSitemaps.length > 0) {
-        const BATCH_SIZE = process.env.RENDER ? 4 : 12;
-        this.workersActive = Math.min(BATCH_SIZE, subSitemaps.length);
+        const BATCH_SIZE = process.env.RENDER ? 3 : 8;
+        const MAX_SUB_SITEMAPS = 5000;
+        const queue = [...subSitemaps];
+        const seenSubSitemaps = new Set<string>(queue);
+        let processedCount = 0;
+        this.workersActive = Math.min(BATCH_SIZE, queue.length);
         this.addLog(
-          `Sous-sitemaps médias détectés : ${subSitemaps.length} (renfort parallèle x${this.workersActive})`,
+          `Sous-sitemaps médias détectés : ${queue.length} (renfort parallèle x${this.workersActive} avec réessais automatiques)`,
         );
-        for (let i = 0; i < subSitemaps.length; i += BATCH_SIZE) {
-          const batch = subSitemaps.slice(i, i + BATCH_SIZE);
+
+        for (let i = 0; i < queue.length; i += BATCH_SIZE) {
+          const batch = queue.slice(i, i + BATCH_SIZE);
           const batchResults = await Promise.all(
             batch.map(async (rawSmUrl) => {
               const smUrl = validatePublicHttpUrl(rawSmUrl, sourceHost);
-              try {
-                const smResp = await fetch(smUrl, {
-                  headers: this.buildHeaders(baseUrl),
-                  signal: AbortSignal.timeout(20000),
-                });
-                if (!smResp.ok) {
-                  return { smUrl, parsed: null as SitemapEntry[] | null, errMsg: `HTTP ${smResp.status}` };
-                }
-                const smXml = await smResp.text();
-                return { smUrl, parsed: parseMovieSitemap(smXml), errMsg: null as string | null };
-              } catch (err) {
+              const fetched = await this.fetchSitemapWithRetry(smUrl, baseUrl, 3);
+              if (!fetched.xml) {
                 return {
                   smUrl,
                   parsed: null as SitemapEntry[] | null,
-                  errMsg: err instanceof Error ? err.message : 'Inconnue',
+                  nestedSitemaps: [] as string[],
+                  errMsg: fetched.errMsg || 'Inconnue',
                 };
               }
+              const parsedUrls = parseMovieSitemap(fetched.xml);
+              const nestedSitemaps = parseSitemapIndex(fetched.xml);
+              return {
+                smUrl,
+                parsed: parsedUrls,
+                nestedSitemaps,
+                errMsg: null as string | null,
+              };
             }),
           );
 
           for (let j = 0; j < batchResults.length; j += 1) {
             const res = batchResults[j];
-            this.current = i + j + 1;
+            if (res.nestedSitemaps.length > 0) {
+              for (const childUrl of res.nestedSitemaps) {
+                if (queue.length >= MAX_SUB_SITEMAPS) break;
+                if (!seenSubSitemaps.has(childUrl)) {
+                  seenSubSitemaps.add(childUrl);
+                  queue.push(childUrl);
+                }
+              }
+              this.subSitemapsCount = queue.length;
+              this.total = queue.length;
+              this.progressTracker.setTotal(this.total);
+            }
+
+            processedCount += 1;
+            this.current = processedCount;
             this.currentUrl = res.smUrl;
             this.progressTracker.update(this.current, this.total);
             if (!res.parsed) {
-              this.errors += 1;
-              this.addLog(`  ↳ Erreur ${res.errMsg} sur ${res.smUrl}`);
+              failedSubSitemaps.push(res.smUrl);
+              this.addLog(`  ↳ Échec temporaire ${res.errMsg} sur ${res.smUrl} (sera réessayé)`);
               continue;
             }
             let localCount = 0;
@@ -746,14 +813,55 @@ export class RobotOrchestrator {
                 localCount += 1;
               }
             }
-            if (i + j < 10 || i + j === subSitemaps.length - 1 || (i + j + 1) % 20 === 0) {
-              this.addLog(`  ↳ [${i + j + 1}/${subSitemaps.length}] ${res.smUrl} : ${localCount} fiches`);
+            if (
+              processedCount <= 10 ||
+              processedCount === queue.length ||
+              processedCount % 20 === 0
+            ) {
+              this.addLog(
+                res.nestedSitemaps.length > 0
+                  ? `  ↳ [${processedCount}/${queue.length}] ${res.smUrl} : +${res.nestedSitemaps.length} sous-sitemap(s)`
+                  : `  ↳ [${processedCount}/${queue.length}] ${res.smUrl} : ${localCount} fiches`,
+              );
             }
+          }
+
+          if (i + BATCH_SIZE < queue.length) {
+            await sleep(process.env.RENDER ? 120 : 40);
+          }
+        }
+
+        // Passe de récupération séquentielle pour garantir 0 sous-sitemap perdu sur 429/503/timeout
+        if (failedSubSitemaps.length > 0) {
+          this.addLog(`Passe de récupération séquentielle sur ${failedSubSitemaps.length} sous-sitemap(s)...`);
+          const permanentlyFailed: string[] = [];
+          for (const retryUrl of failedSubSitemaps) {
+            await sleep(1000);
+            const recovered = await this.fetchSitemapWithRetry(retryUrl, baseUrl, 2);
+            if (!recovered.xml) {
+              permanentlyFailed.push(retryUrl);
+              this.errors += 1;
+              this.addLog(`  ✗ Abandon définitif (${recovered.errMsg}) : ${retryUrl}`);
+              continue;
+            }
+            const parsedUrls = parseMovieSitemap(recovered.xml);
+            for (const entry of parsedUrls) {
+              if (!seenUrls.has(entry.url)) {
+                seenUrls.add(entry.url);
+                rawEntries.push(entry);
+              }
+            }
+            this.addLog(`  ✓ Récupéré : ${retryUrl} (+${parsedUrls.length} fiches)`);
+          }
+          if (permanentlyFailed.length > 0) {
+            this.addLog(
+              `⚠ Attention : ${permanentlyFailed.length} sous-sitemap(s) sur ${queue.length} restent inaccessibles.`,
+            );
           }
         }
       }
 
-      // Si des URLs d'épisodes existent (/anime/nom/ep/), ignorer les fiches vitrines (/anime/nom/) sans épisode
+      // Si des URLs d'épisodes existent (/anime/nom/ep/), ignorer uniquement les fiches vitrines (/anime/nom/) parentes
       const allNormalizedPaths = rawEntries.map((e) => {
         try {
           return new URL(e.url).pathname.replace(/\/+$/, '');
@@ -762,24 +870,17 @@ export class RobotOrchestrator {
         }
       });
       const parentPrefixSet = new Set<string>();
-      let hasEpisodeLevelAnimeUrls = false;
       for (const p of allNormalizedPaths) {
         const parts = p.split('/').filter(Boolean);
         if (parts.length >= 3) {
           parentPrefixSet.add(`/${parts.slice(0, 2).join('/')}`);
-          if (parts[0] === 'anime' || parts[0] === 'animes') {
-            hasEpisodeLevelAnimeUrls = true;
-          }
         }
       }
 
-      const allEntries = rawEntries.filter((entry, idx) => {
+      const allEntries = rawEntries.filter((_, idx) => {
         const p = allNormalizedPaths[idx];
         const parts = p.split('/').filter(Boolean);
         if (parts.length === 2 && parentPrefixSet.has(p)) {
-          return false;
-        }
-        if (hasEpisodeLevelAnimeUrls && parts.length === 2 && (parts[0] === 'anime' || parts[0] === 'animes')) {
           return false;
         }
         return true;
@@ -798,15 +899,16 @@ export class RobotOrchestrator {
       this.progressTracker.finish();
       this.addLog(`Découverte terminée : ${allEntries.length} fiches (films/séries/animés) recensées et sauvegardées.`);
       if (this.db.isSupabaseConfigured()) {
-        void this.db.syncSitemapToSupabase(
+        const syncRes = await this.db.syncSitemapToSupabase(
           this.discoveredEntries,
           this.subSitemapsCount,
           this.lastDiscoveredAt,
-        ).then((syncRes) => {
-          if (syncRes.synced) {
-            this.addLog(`  ↳ Cache Sitemap sauvegardé dans Supabase (${syncRes.count} URLs).`);
-          }
-        });
+        );
+        if (syncRes.synced) {
+          this.addLog(`  ↳ Cache Sitemap sauvegardé dans Supabase (${syncRes.count} URLs).`);
+        } else if (syncRes.error) {
+          this.addLog(`  ⚠ Synchro Sitemap Supabase partielle : ${syncRes.error}`);
+        }
       }
       return this.getStatusSnapshot().sitemapSummary;
     } catch (err) {
@@ -855,6 +957,10 @@ export class RobotOrchestrator {
     let hostSelectOptionCount = 0;
     let hasCfpButtons = false;
     let embeddedSources: ReturnType<typeof extractMadaraChapterSources> = [];
+    let episodeLang = 'Inconnue';
+    const containerIframes: Array<{ url: string; hostLabel: string }> = [];
+    const hostSelectRedirects: Array<{ url: string; label: string }> = [];
+    const hostSelectQueryValues: Array<{ value: string; label: string }> = [];
 
     {
       const html = await resp.text();
@@ -865,9 +971,11 @@ export class RobotOrchestrator {
         $('title').first().text().trim() ||
         'Média sans titre';
 
-      const tmdbMatch = html.match(/tmdb\s*[=:]\s*["']?(\d{2,10})/i);
-      const pidMatch = html.match(/(?:pid|post_id)\s*[=:]\s*["']?(\d{1,10})/i);
-      const yearMatch = html.match(/year\s*[=:]\s*["']?((?:19|20)\d{2})/i);
+      const tmdbMatch =
+        html.match(/(?:data-)?tmdb(?:[-_]?id)?\s*[=:]\s*["']?(\d{2,10})/i) ||
+        html.match(/\/wp-json\/coflix\/v1\/resolve\?[^"'<>]*\btmdb=(\d{2,10})/i);
+      const pidMatch = html.match(/(?:data-)?(?:pid|post[-_]?id)\s*[=:]\s*["']?(\d{1,10})/i);
+      const yearMatch = html.match(/(?:data-)?year\s*[=:]\s*["']?((?:19|20)\d{2})/i);
       tmdbId = tmdbMatch?.[1] || null;
       pid = pidMatch?.[1] || null;
       const yearHint = yearMatch ? Number(yearMatch[1]) : null;
@@ -888,7 +996,7 @@ export class RobotOrchestrator {
         yearHint,
         episodeHint,
       });
-      const episodeLang = normalizeLanguage(`${rawTitre} ${movieUrl}`);
+      episodeLang = normalizeLanguage(`${rawTitre} ${movieUrl}`);
 
       const selectedHostLabel = $(
         'select.host-select option[selected], select.selectpicker.host-select option[selected], select.host-select option',
@@ -901,7 +1009,24 @@ export class RobotOrchestrator {
         'select.host-select option, select.selectpicker.host-select option',
       ).filter((_, el) => {
         const label = $(el).text().trim();
-        return Boolean(label) && !/choisir|select|aucun/i.test(label);
+        if (!label || /choisir|select|aucun/i.test(label)) return false;
+        const optVal = ($(el).attr('value') || '').trim();
+        const redirectRaw = (
+          $(el).attr('data-redirect') ||
+          $(el).attr('data-url') ||
+          $(el).attr('data-href') ||
+          (optVal.startsWith('http') ? optVal : '') ||
+          ''
+        ).trim();
+        if (redirectRaw && redirectRaw.startsWith('http') && !hostSelectRedirects.some((h) => h.url === redirectRaw)) {
+          hostSelectRedirects.push({ url: redirectRaw, label });
+        } else if (
+          (optVal || label) &&
+          !hostSelectQueryValues.some((h) => h.value === (optVal || label))
+        ) {
+          hostSelectQueryValues.push({ value: optVal || label, label });
+        }
+        return true;
       }).length;
       hasCfpButtons = $('button.cfp-menu-btn, button.cfp-item').length > 0;
 
@@ -926,12 +1051,21 @@ export class RobotOrchestrator {
         }
       }
 
-      // 2. Iframes déjà présentes dans le DOM statique
-      $('iframe').each((_, el) => {
-        const rawSrc = ($(el).attr('src') || $(el).attr('data-src') || '').trim();
+      // 2. Iframes déjà présentes dans le DOM statique (avec gestion src, data-src, data-lazy-src, data-litespeed-src, noscript)
+      const registerStaticIframe = (rawSrcInput: string, sourceDetail: string) => {
+        const rawSrc = rawSrcInput.trim();
         if (!rawSrc || rawSrc.startsWith('about:')) return;
         const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
-        if (src.startsWith('http') && !isIgnoredIframeUrl(src) && !lecteursMap.has(src)) {
+        if (!src.startsWith('http') || isIgnoredIframeUrl(src)) return;
+
+        if (isContainerIframeUrl(src)) {
+          if (!containerIframes.some((c) => c.url === src)) {
+            containerIframes.push({ url: src, hostLabel: selectedHostLabel });
+          }
+          return;
+        }
+
+        if (!lecteursMap.has(src)) {
           const playerInfo = normalizePlayerInfo({
             rawServerLabel: selectedHostLabel ? 'Serveur 1' : 'Serveur DOM',
             rawItemLabel: selectedHostLabel || undefined,
@@ -944,10 +1078,162 @@ export class RobotOrchestrator {
             langue: playerInfo.langue,
             url_iframe: src,
             statut: 'actif',
-            detail: 'HTML initial',
+            detail: sourceDetail,
           });
         }
+      };
+
+      $('iframe').each((_, el) => {
+        const rawSrc =
+          $(el).attr('src') ||
+          $(el).attr('data-src') ||
+          $(el).attr('data-lazy-src') ||
+          $(el).attr('data-litespeed-src') ||
+          '';
+        registerStaticIframe(rawSrc, 'HTML initial');
       });
+
+      $('noscript').each((_, el) => {
+        const innerHtml = $(el).html() || '';
+        if (!innerHtml.toLowerCase().includes('<iframe')) return;
+        const $n = cheerio.load(innerHtml);
+        $n('iframe').each((__, ifr) => {
+          const rawSrc =
+            $n(ifr).attr('src') ||
+            $n(ifr).attr('data-src') ||
+            $n(ifr).attr('data-lazy-src') ||
+            '';
+          registerStaticIframe(rawSrc, 'HTML noscript');
+        });
+      });
+
+      // 2b. Attributs embarqués directs sur boutons lecteurs (data-embed, data-iframe, data-player, data-video, data-url)
+      $('button.cfp-item, .player-item, .server-item, [data-embed], [data-iframe], [data-player], [data-video]').each(
+        (idx, el) => {
+          const rawEmbed = (
+            $(el).attr('data-embed') ||
+            $(el).attr('data-iframe') ||
+            $(el).attr('data-player') ||
+            $(el).attr('data-video') ||
+            $(el).attr('data-url') ||
+            ''
+          ).trim();
+          if (!rawEmbed) return;
+          const normalizedEmbed = rawEmbed.startsWith('//') ? `https:${rawEmbed}` : rawEmbed;
+          if (
+            !normalizedEmbed.startsWith('http') ||
+            isIgnoredIframeUrl(normalizedEmbed) ||
+            normalizedEmbed === movieUrl
+          ) {
+            return;
+          }
+          if (isContainerIframeUrl(normalizedEmbed)) {
+            if (!containerIframes.some((c) => c.url === normalizedEmbed)) {
+              containerIframes.push({
+                url: normalizedEmbed,
+                hostLabel: $(el).text().replace(/\s+/g, ' ').trim(),
+              });
+            }
+            return;
+          }
+          if (!lecteursMap.has(normalizedEmbed)) {
+            const label = $(el).text().replace(/\s+/g, ' ').trim();
+            const playerInfo = normalizePlayerInfo({
+              rawServerLabel: `Serveur ${idx + 1}`,
+              rawItemLabel: label || undefined,
+              urlIframe: normalizedEmbed,
+              fallbackLang: episodeLang,
+            });
+            lecteursMap.set(normalizedEmbed, {
+              nom_serveur: playerInfo.nom_serveur,
+              fournisseur: playerInfo.fournisseur,
+              langue: playerInfo.langue,
+              url_iframe: normalizedEmbed,
+              statut: 'actif',
+              detail: 'Attribut data lecteur',
+            });
+          }
+        },
+      );
+    }
+
+    // 2c. Déballage HTTP léger des iframes conteneurs (/embed.php, /video.php) pour récupérer la vraie iframe finale
+    let unresolvedContainerCount = 0;
+    if (containerIframes.length > 0) {
+      await Promise.all(
+        containerIframes.map(async ({ url: containerUrl, hostLabel }, idx) => {
+          let unwrapped = false;
+          try {
+            const safeContainer = validatePublicHttpUrl(containerUrl);
+            const cResp = await fetch(safeContainer, {
+              headers: this.buildHeaders(movieUrl),
+              signal: AbortSignal.timeout(10000),
+            });
+            if (cResp.ok) {
+              const cHtml = await cResp.text();
+              const embeddedInContainer = extractMadaraChapterSources(cHtml);
+              for (const srcItem of embeddedInContainer) {
+                if (!lecteursMap.has(srcItem.iframeUrl)) {
+                  const playerInfo = normalizePlayerInfo({
+                    rawServerLabel: srcItem.serverLabel,
+                    rawItemLabel: srcItem.itemLabel || hostLabel,
+                    urlIframe: srcItem.iframeUrl,
+                    fallbackLang: episodeLang,
+                  });
+                  lecteursMap.set(srcItem.iframeUrl, {
+                    nom_serveur: playerInfo.nom_serveur,
+                    fournisseur: playerInfo.fournisseur,
+                    langue: playerInfo.langue,
+                    url_iframe: srcItem.iframeUrl,
+                    statut: 'actif',
+                    detail: 'Conteneur déballé HTTP',
+                  });
+                  unwrapped = true;
+                }
+              }
+
+              const $c = cheerio.load(cHtml);
+              $c('iframe').each((_, innerEl) => {
+                const rawInner = (
+                  $c(innerEl).attr('src') ||
+                  $c(innerEl).attr('data-src') ||
+                  $c(innerEl).attr('data-lazy-src') ||
+                  ''
+                ).trim();
+                if (!rawInner || rawInner.startsWith('about:')) return;
+                const innerSrc = rawInner.startsWith('//') ? `https:${rawInner}` : rawInner;
+                if (
+                  innerSrc.startsWith('http') &&
+                  !isIgnoredIframeUrl(innerSrc) &&
+                  !isContainerIframeUrl(innerSrc) &&
+                  !lecteursMap.has(innerSrc)
+                ) {
+                  const playerInfo = normalizePlayerInfo({
+                    rawServerLabel: `Serveur ${idx + 1}`,
+                    rawItemLabel: hostLabel || undefined,
+                    urlIframe: innerSrc,
+                    fallbackLang: episodeLang,
+                  });
+                  lecteursMap.set(innerSrc, {
+                    nom_serveur: playerInfo.nom_serveur,
+                    fournisseur: playerInfo.fournisseur,
+                    langue: playerInfo.langue,
+                    url_iframe: innerSrc,
+                    statut: 'actif',
+                    detail: 'Conteneur déballé HTTP',
+                  });
+                  unwrapped = true;
+                }
+              });
+            }
+          } catch {
+            // Fallback silencieux si conteneur protégé JS
+          }
+          if (!unwrapped) {
+            unresolvedContainerCount += 1;
+          }
+        }),
+      );
     }
 
     // 3. Tentative d'appel direct /wp-json/coflix/v1/resolve si TMDB/PID détectés
@@ -1019,11 +1305,96 @@ export class RobotOrchestrator {
       }
     }
 
+    // 3b. Fallback Madara ?host=... si host-select propose des URLs redirect ou des options serveur sans thisChapterSources
+    if (embeddedSources.length === 0) {
+      const candidateHosts: Array<{ url: string; label: string }> = [...hostSelectRedirects];
+      if (candidateHosts.length === 0 && hostSelectQueryValues.length > 1) {
+        const baseParsed = new URL(movieUrl);
+        for (const item of hostSelectQueryValues.slice(0, 8)) {
+          const nextUrl = new URL(baseParsed.toString());
+          nextUrl.searchParams.set('host', item.value);
+          candidateHosts.push({ url: nextUrl.toString(), label: item.label });
+        }
+      }
+      if (candidateHosts.length > 0) {
+        const movieOriginHost = new URL(movieUrl).host;
+        await Promise.all(
+          candidateHosts.slice(0, 8).map(async ({ url: hostUrl, label }, idx) => {
+            try {
+              const safeHostUrl = validatePublicHttpUrl(hostUrl, movieOriginHost);
+              if (safeHostUrl === movieUrl) return;
+              const hResp = await fetch(safeHostUrl, {
+                headers: this.buildHeaders(movieUrl),
+                signal: AbortSignal.timeout(12000),
+              });
+              if (!hResp.ok) return;
+              const hHtml = await hResp.text();
+              const hSources = extractMadaraChapterSources(hHtml);
+              for (const srcItem of hSources) {
+                if (!lecteursMap.has(srcItem.iframeUrl)) {
+                  const playerInfo = normalizePlayerInfo({
+                    rawServerLabel: srcItem.serverLabel,
+                    rawItemLabel: srcItem.itemLabel || label,
+                    urlIframe: srcItem.iframeUrl,
+                    fallbackLang: episodeLang,
+                  });
+                  lecteursMap.set(srcItem.iframeUrl, {
+                    nom_serveur: playerInfo.nom_serveur,
+                    fournisseur: playerInfo.fournisseur,
+                    langue: playerInfo.langue,
+                    url_iframe: srcItem.iframeUrl,
+                    statut: 'actif',
+                    detail: 'Madara host redirect',
+                  });
+                }
+              }
+              const $h = cheerio.load(hHtml);
+              $h('iframe').each((_, el) => {
+                const rawSrc = (
+                  $h(el).attr('src') ||
+                  $h(el).attr('data-src') ||
+                  $h(el).attr('data-lazy-src') ||
+                  $h(el).attr('data-litespeed-src') ||
+                  ''
+                ).trim();
+                if (!rawSrc || rawSrc.startsWith('about:')) return;
+                const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
+                if (
+                  src.startsWith('http') &&
+                  !isIgnoredIframeUrl(src) &&
+                  !isContainerIframeUrl(src) &&
+                  !lecteursMap.has(src)
+                ) {
+                  const playerInfo = normalizePlayerInfo({
+                    rawServerLabel: `Serveur ${idx + 1}`,
+                    rawItemLabel: label || undefined,
+                    urlIframe: src,
+                    fallbackLang: episodeLang,
+                  });
+                  lecteursMap.set(src, {
+                    nom_serveur: playerInfo.nom_serveur,
+                    fournisseur: playerInfo.fournisseur,
+                    langue: playerInfo.langue,
+                    url_iframe: src,
+                    statut: 'actif',
+                    detail: 'Madara host redirect',
+                  });
+                }
+              });
+            } catch {
+              // Fallback silencieux
+            }
+          }),
+        );
+      }
+    }
+
     const lecteurs = sortLecteursDeterministically(Array.from(lecteursMap.values()));
     const needsBrowserFallback =
       lecteurs.length === 0 ||
+      unresolvedContainerCount > 0 ||
       (hasCfpButtons && resolveApiCount === 0) ||
-      (hostSelectOptionCount > 1 && embeddedSources.length === 0 && resolveApiCount === 0);
+      (hostSelectOptionCount > 1 && embeddedSources.length === 0 && resolveApiCount === 0 && lecteurs.length <= 1);
 
     if (verifyDeadLinks && lecteurs.length > 0 && !needsBrowserFallback) {
       await Promise.all(
@@ -1190,7 +1561,12 @@ export class RobotOrchestrator {
           const directUrls = await page.mainFrame().evaluate(() => {
             const urls: string[] = [];
             document.querySelectorAll('iframe').forEach((el) => {
-              const raw = (el.getAttribute('src') || el.getAttribute('data-src') || '').trim();
+              const raw = (
+                el.getAttribute('src') ||
+                el.getAttribute('data-src') ||
+                el.getAttribute('data-lazy-src') ||
+                ''
+              ).trim();
               if (!raw || raw.startsWith('about:')) return;
               urls.push(raw.startsWith('//') ? `https:${raw}` : raw);
             });
@@ -1237,7 +1613,12 @@ export class RobotOrchestrator {
               const innerUrls = await frame.evaluate(() => {
                 const urls: string[] = [];
                 document.querySelectorAll('iframe').forEach((el) => {
-                  const raw = (el.getAttribute('src') || el.getAttribute('data-src') || '').trim();
+                  const raw = (
+                    el.getAttribute('src') ||
+                    el.getAttribute('data-src') ||
+                    el.getAttribute('data-lazy-src') ||
+                    ''
+                  ).trim();
                   if (!raw || raw.startsWith('about:')) return;
                   urls.push(raw.startsWith('//') ? `https:${raw}` : raw);
                 });
@@ -1717,23 +2098,32 @@ export class RobotOrchestrator {
       cle_tri: extracted.cleTri,
     };
 
-    const filmId = this.db.upsertFilm(extracted.titre, extracted.tmdbId, safeUrl, null, filmMeta);
-    this.db.saveLecteurs(filmId, extracted.lecteurs);
-    const syncRes = await this.db.syncFilmToSupabase(
-      extracted.titre,
-      extracted.tmdbId,
-      safeUrl,
-      null,
-      extracted.lecteurs,
-      filmMeta,
-    );
+    let syncRes: { synced: boolean; savedLecteurs: number; error?: string } = {
+      synced: false,
+      savedLecteurs: 0,
+    };
 
-    if (this.db.isSupabaseConfigured()) {
-      if (syncRes.synced) {
-        this.addLog(`  ↳ Supabase synchronisé (${syncRes.savedLecteurs} lecteur(s)).`);
-      } else if (syncRes.error) {
-        this.addLog(`  ⚠ Échec synchro Supabase : ${syncRes.error}`);
+    if (extracted.lecteurs.length > 0) {
+      const filmId = this.db.upsertFilm(extracted.titre, extracted.tmdbId, safeUrl, null, filmMeta);
+      this.db.saveLecteurs(filmId, extracted.lecteurs);
+      syncRes = await this.db.syncFilmToSupabase(
+        extracted.titre,
+        extracted.tmdbId,
+        safeUrl,
+        null,
+        extracted.lecteurs,
+        filmMeta,
+      );
+
+      if (this.db.isSupabaseConfigured()) {
+        if (syncRes.synced) {
+          this.addLog(`  ↳ Supabase synchronisé (${syncRes.savedLecteurs} lecteur(s)).`);
+        } else if (syncRes.error) {
+          this.addLog(`  ⚠ Échec synchro Supabase : ${syncRes.error}`);
+        }
       }
+    } else {
+      this.addLog(`  ↳ 0 lecteur détecté sur ${safeUrl} — fiche non enregistrée en base.`);
     }
 
     this.addLog(
@@ -1805,7 +2195,11 @@ export class RobotOrchestrator {
     this.workersActive = 1;
     this.currentUrl = '';
 
-    const knownLastmod = this.db.getUrlLastmodMap();
+    const minVerifiedAfterIso =
+      options.minVerifiedAfterIso !== undefined
+        ? options.minVerifiedAfterIso
+        : REANALYZE_DEPLOY_EPOCH_ISO;
+    const knownLastmod = this.db.getUrlLastmodMap(minVerifiedAfterIso);
     const pendingEntries: SitemapEntry[] = [];
     for (const entry of entries) {
       if (options.forceRescan) {
@@ -2076,125 +2470,156 @@ export class RobotOrchestrator {
       };
     };
 
+    const preflightSkippedIndices = new Set<number>();
+
     try {
-      // 1. Test initial obligatoire sur la 1ère fiche en attente avant de lancer les ouvriers parallèles
+      // 1. Test initial robuste (jusqu'à 3 fiches échantillons) afin qu'une seule page vide/404 ne bloque pas tout le catalogue
       if (runPreflight) {
-        const firstEntry = pendingEntries[0];
-        cursor = 1;
-        this.current = this.skipped + 1;
-        this.currentUrl = firstEntry.url;
-        this.addLog(`Test automatique initial sur la 1ère fiche : ${firstEntry.url}`);
+        const candidateIndices = Array.from(
+          new Set([
+            0,
+            Math.min(1, pendingEntries.length - 1),
+            Math.floor(pendingEntries.length / 2),
+          ]),
+        );
 
-        try {
-          const extracted = await extractSmart(firstEntry.url);
+        let verifiedPreflight = false;
+        let lastDiag = diagnosePreflightFailure({ playersCount: 0, url: pendingEntries[0].url });
 
-          if (extracted.lecteurs.length === 0) {
-            this.errors += 1;
-            const diag = diagnosePreflightFailure({ playersCount: 0, url: firstEntry.url });
+        for (const sampleIdx of candidateIndices) {
+          if (this.stopRequested) break;
+          const sampleEntry = pendingEntries[sampleIdx];
+          preflightSkippedIndices.add(sampleIdx);
+          this.currentUrl = sampleEntry.url;
+          this.addLog(`Test automatique initial (${preflightSkippedIndices.size}/${candidateIndices.length}) : ${sampleEntry.url}`);
+
+          try {
+            const extracted = await extractSmart(sampleEntry.url);
+
+            if (extracted.lecteurs.length === 0) {
+              this.errors += 1;
+              completedInRun += 1;
+              this.current = this.skipped + completedInRun;
+              this.progressTracker.update(completedInRun, pendingEntries.length);
+              lastDiag = diagnosePreflightFailure({ playersCount: 0, url: sampleEntry.url });
+              this.addLog(`  ↳ 0 lecteur sur l'échantillon ${sampleEntry.url} — essai de l'échantillon suivant.`);
+              continue;
+            }
+
+            const { savedCount, syncRes } = await persistExtracted(sampleEntry, extracted, true);
+            if (this.db.isSupabaseConfigured() && !syncRes.synced && syncRes.error) {
+              this.errors += 1;
+              const diag = diagnosePreflightFailure({
+                playersCount: savedCount,
+                supabaseError: syncRes.error,
+                url: sampleEntry.url,
+              });
+              this.preflightResult = {
+                ok: false,
+                titre: extracted.titre,
+                url: sampleEntry.url,
+                playersCount: savedCount,
+                title: diag.title,
+                message: diag.message,
+                actionHint: diag.actionHint,
+                testedAt: new Date().toISOString(),
+              };
+              await this.notifyUser({
+                level: 'error',
+                stage: 'preflight',
+                title: diag.title,
+                message: diag.message,
+                actionHint: diag.actionHint,
+                testedUrl: sampleEntry.url,
+                playersFound: savedCount,
+              });
+              this.status = 'error';
+              return { preflightOk: false };
+            }
+
+            const remaining = Math.max(0, pendingEntries.length - preflightSkippedIndices.size);
+            const msg =
+              remaining > 0
+                ? `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s). Renfort x${workerCount} activé sur ${remaining} fiche(s) restante(s).`
+                : `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s).`;
             this.preflightResult = {
-              ok: false,
+              ok: true,
               titre: extracted.titre,
-              url: firstEntry.url,
-              playersCount: 0,
-              title: diag.title,
-              message: diag.message,
-              actionHint: diag.actionHint,
+              url: sampleEntry.url,
+              playersCount: savedCount,
+              title: `Test initial réussi (${savedCount} lecteur(s))`,
+              message: msg,
               testedAt: new Date().toISOString(),
             };
             await this.notifyUser({
-              level: 'error',
+              level: 'success',
               stage: 'preflight',
-              title: diag.title,
-              message: diag.message,
-              actionHint: diag.actionHint,
-              testedUrl: firstEntry.url,
-              playersFound: 0,
-            });
-            this.status = 'error';
-            return { preflightOk: false };
-          }
-
-          const { savedCount, syncRes } = await persistExtracted(firstEntry, extracted, true);
-          if (this.db.isSupabaseConfigured() && !syncRes.synced && syncRes.error) {
-            this.errors += 1;
-            const diag = diagnosePreflightFailure({
-              playersCount: savedCount,
-              supabaseError: syncRes.error,
-              url: firstEntry.url,
-            });
-            this.preflightResult = {
-              ok: false,
-              titre: extracted.titre,
-              url: firstEntry.url,
-              playersCount: savedCount,
-              title: diag.title,
-              message: diag.message,
-              actionHint: diag.actionHint,
-              testedAt: new Date().toISOString(),
-            };
-            await this.notifyUser({
-              level: 'error',
-              stage: 'preflight',
-              title: diag.title,
-              message: diag.message,
-              actionHint: diag.actionHint,
-              testedUrl: firstEntry.url,
+              title: `Test initial réussi — ${extracted.titre}`,
+              message: msg,
+              testedUrl: sampleEntry.url,
               playersFound: savedCount,
             });
-            this.status = 'error';
-            return { preflightOk: false };
+            const syncSuffix = this.db.isSupabaseConfigured()
+              ? syncRes.synced
+                ? ' · Supabase OK'
+                : ` · Supabase erreur (${syncRes.error || 'inconnue'})`
+              : '';
+            completedInRun += 1;
+            this.current = this.skipped + completedInRun;
+            this.progressTracker.update(completedInRun, pendingEntries.length);
+            this.addLog(`[${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`);
+            verifiedPreflight = true;
+            break;
+          } catch (err) {
+            this.errors += 1;
+            completedInRun += 1;
+            this.current = this.skipped + completedInRun;
+            this.progressTracker.update(completedInRun, pendingEntries.length);
+            const errMsg = (err instanceof Error ? err.message : 'Échec').slice(0, 220);
+            lastDiag = diagnosePreflightFailure({ errorMessage: errMsg, url: sampleEntry.url });
+            if (lastDiag.code !== 'NOT_FOUND') {
+              this.preflightResult = {
+                ok: false,
+                url: sampleEntry.url,
+                playersCount: 0,
+                title: lastDiag.title,
+                message: lastDiag.message,
+                actionHint: lastDiag.actionHint,
+                testedAt: new Date().toISOString(),
+              };
+              await this.notifyUser({
+                level: 'error',
+                stage: 'preflight',
+                title: lastDiag.title,
+                message: lastDiag.message,
+                actionHint: lastDiag.actionHint,
+                testedUrl: sampleEntry.url,
+                playersFound: 0,
+              });
+              this.status = 'error';
+              return { preflightOk: false };
+            }
+            this.addLog(`  ↳ Fiche test introuvable (${errMsg}) — essai d'un autre échantillon.`);
           }
+        }
 
-          const remaining = Math.max(0, pendingEntries.length - 1);
-          const msg =
-            remaining > 0
-              ? `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s). Renfort x${workerCount} activé sur ${remaining} fiche(s) restante(s).`
-              : `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s).`;
-          this.preflightResult = {
-            ok: true,
-            titre: extracted.titre,
-            url: firstEntry.url,
-            playersCount: savedCount,
-            title: `Test initial réussi (${savedCount} lecteur(s))`,
-            message: msg,
-            testedAt: new Date().toISOString(),
-          };
-          await this.notifyUser({
-            level: 'success',
-            stage: 'preflight',
-            title: `Test initial réussi — ${extracted.titre}`,
-            message: msg,
-            testedUrl: firstEntry.url,
-            playersFound: savedCount,
-          });
-          const syncSuffix = this.db.isSupabaseConfigured()
-            ? syncRes.synced
-              ? ' · Supabase OK'
-              : ` · Supabase erreur (${syncRes.error || 'inconnue'})`
-            : '';
-          completedInRun += 1;
-          this.progressTracker.update(completedInRun, pendingEntries.length);
-          this.addLog(`[${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`);
-        } catch (err) {
-          this.errors += 1;
-          const errMsg = (err instanceof Error ? err.message : 'Échec').slice(0, 220);
-          const diag = diagnosePreflightFailure({ errorMessage: errMsg, url: firstEntry.url });
+        if (!verifiedPreflight) {
           this.preflightResult = {
             ok: false,
-            url: firstEntry.url,
+            url: pendingEntries[0].url,
             playersCount: 0,
-            title: diag.title,
-            message: diag.message,
-            actionHint: diag.actionHint,
+            title: lastDiag.title,
+            message: lastDiag.message,
+            actionHint: lastDiag.actionHint,
             testedAt: new Date().toISOString(),
           };
           await this.notifyUser({
             level: 'error',
             stage: 'preflight',
-            title: diag.title,
-            message: diag.message,
-            actionHint: diag.actionHint,
-            testedUrl: firstEntry.url,
+            title: lastDiag.title,
+            message: lastDiag.message,
+            actionHint: lastDiag.actionHint,
+            testedUrl: pendingEntries[0].url,
             playersFound: 0,
           });
           this.status = 'error';
@@ -2218,6 +2643,9 @@ export class RobotOrchestrator {
               this.status = 'stopped';
               break;
             }
+            while (cursor < pendingEntries.length && preflightSkippedIndices.has(cursor)) {
+              cursor += 1;
+            }
             if (cursor >= pendingEntries.length) {
               break;
             }
@@ -2234,6 +2662,16 @@ export class RobotOrchestrator {
               const extracted = await extractSmart(entry.url);
 
               consecutiveBlocks = 0;
+              if (extracted.lecteurs.length === 0) {
+                this.errors += 1;
+                completedInRun += 1;
+                this.progressTracker.update(completedInRun, pendingEntries.length);
+                this.addLog(
+                  `[Ouvrier ${workerId} · ${this.current}/${this.total}] ${extracted.titre} — 0 lecteur trouvé (non sauvegardée, à réessayer)`,
+                );
+                continue;
+              }
+
               const { savedCount } = await persistExtracted(entry, extracted, false);
               const syncSuffix = this.db.isSupabaseConfigured() ? ' · Batch Supabase' : '';
 
@@ -2567,7 +3005,22 @@ export class RobotOrchestrator {
     void this.runAutonomousCycle('manual');
   }
 
-  async runAutonomousCycle(trigger: 'startup' | 'schedule' | 'manual'): Promise<void> {
+  triggerFullReanalysisFromScratch(): void {
+    if (this.hydrating) {
+      throw new Error(
+        'Restauration initiale depuis Supabase en cours : patientez quelques secondes avant de relancer.',
+      );
+    }
+    if (this.autopilotRunning || this.status === 'running' || this.status === 'paused') {
+      throw new Error('Un cycle ou un robot est déjà en cours d’exécution.');
+    }
+    void this.runAutonomousCycle('manual', { forceFullReanalysis: true });
+  }
+
+  async runAutonomousCycle(
+    trigger: 'startup' | 'schedule' | 'manual',
+    options?: { forceFullReanalysis?: boolean },
+  ): Promise<void> {
     if (this.hydrating || this.autopilotRunning || this.status === 'running' || this.status === 'paused') {
       return;
     }
@@ -2578,8 +3031,14 @@ export class RobotOrchestrator {
     }
 
     this.autopilotRunning = true;
-    const triggerLabel =
-      trigger === 'startup' ? 'démarrage' : trigger === 'manual' ? 'manuel' : 'planifié';
+    const forceFullReanalysis = Boolean(options?.forceFullReanalysis);
+    const triggerLabel = forceFullReanalysis
+      ? 'ré-analyse complète depuis zéro'
+      : trigger === 'startup'
+        ? 'démarrage'
+        : trigger === 'manual'
+          ? 'manuel'
+          : 'planifié';
     this.addLog(`Autopilote : début du cycle (${triggerLabel}).`);
 
     try {
@@ -2611,11 +3070,22 @@ export class RobotOrchestrator {
         return;
       }
 
-      // Étape 1 : Sitemap XML (sur startup, réutiliser le cache restauré s'il est présent et récent)
-      const cacheAgeMs = this.lastDiscoveredAt
-        ? Date.now() - new Date(this.lastDiscoveredAt).getTime()
-        : Number.POSITIVE_INFINITY;
+      if (forceFullReanalysis) {
+        const purged = this.db.purgeEmptyFilmsLocal(true);
+        if (purged > 0) {
+          this.addLog(`Nettoyage préalable : ${purged} fiche(s) vide(s) sans lecteur supprimée(s).`);
+        }
+      }
+
+      // Étape 1 : Sitemap XML (sur startup, forcer une redécouverte complète si cache antérieur au déploiement)
+      const lastDiscoveredMs = parseUtcTimestampMs(this.lastDiscoveredAt);
+      const deployEpochMs = parseUtcTimestampMs(REANALYZE_DEPLOY_EPOCH_ISO) ?? 0;
+      const needsPostDeploySitemaps = lastDiscoveredMs === null || lastDiscoveredMs < deployEpochMs;
+      const cacheAgeMs =
+        lastDiscoveredMs !== null ? Date.now() - lastDiscoveredMs : Number.POSITIVE_INFINITY;
       const canReuseStartupCache =
+        !forceFullReanalysis &&
+        !needsPostDeploySitemaps &&
         trigger === 'startup' &&
         this.discoveredEntries.length > 0 &&
         Number.isFinite(cacheAgeMs) &&
@@ -2626,6 +3096,11 @@ export class RobotOrchestrator {
           `Cache Sitemap conservé au démarrage (${this.discoveredEntries.length} fiches) — reprise directe sans re-scanner les sitemaps XML.`,
         );
       } else {
+        if (needsPostDeploySitemaps && !forceFullReanalysis) {
+          this.addLog(
+            'Mise à jour post-déploiement détectée : ré-analyse complète des sitemaps et du catalogue depuis le début.',
+          );
+        }
         try {
           await this.discoverSitemap();
         } catch (err) {
@@ -2652,13 +3127,15 @@ export class RobotOrchestrator {
         }
       }
 
-      const knownLastmod = this.db.getUrlLastmodMap();
-      const pendingCount = this.discoveredEntries.filter((e) => {
-        const storedLastmod = knownLastmod.get(e.url);
-        return storedLastmod === undefined || Boolean(e.lastmod && storedLastmod !== e.lastmod);
-      }).length;
+      const knownLastmod = this.db.getUrlLastmodMap(REANALYZE_DEPLOY_EPOCH_ISO);
+      const pendingCount = forceFullReanalysis
+        ? this.discoveredEntries.length
+        : this.discoveredEntries.filter((e) => {
+            const storedLastmod = knownLastmod.get(e.url);
+            return storedLastmod === undefined || Boolean(e.lastmod && storedLastmod !== e.lastmod);
+          }).length;
 
-      // Étape 2 : Test auto sur 1 fiche + extraction des fiches en attente
+      // Étape 2 : Test auto sur échantillon + extraction des fiches en attente
       if (pendingCount === 0) {
         this.preflightResult = {
           ok: true,
@@ -2681,10 +3158,11 @@ export class RobotOrchestrator {
           engineMode: cfg.engine_mode,
           concurrency: cfg.concurrency,
           verifyDeadLinks: true,
-          forceRescan: false,
+          forceRescan: forceFullReanalysis,
           delayMinSec: cfg.delay_min_sec,
           delayMaxSec: cfg.delay_max_sec,
           autoPreflight: true,
+          minVerifiedAfterIso: REANALYZE_DEPLOY_EPOCH_ISO,
         });
         if (!batchRes.preflightOk) {
           return;

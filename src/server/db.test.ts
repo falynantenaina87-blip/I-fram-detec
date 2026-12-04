@@ -57,6 +57,40 @@ test('queryCatalogPaginated and queryLinksPaginated return exact pages and filte
     assert.equal(linksP1.links.length, 5);
     assert.equal(linksP1.totalLecteurs, p1.totalLecteurs);
     assert.equal(linksP1.totalPages, Math.ceil(linksP1.totalLecteurs / 5));
+
+    const bId = storage.upsertFilm(
+      'Boruto: Naruto Next Generations — 01 VOSTFR',
+      null,
+      'https://source.example.test/anime/boruto-naruto-next-generations/ep-01-vostfr/',
+      null,
+    );
+    storage.saveLecteurs(bId, [
+      { nom_serveur: 'Serveur 1', langue: 'VOSTFR', url_iframe: 'https://cdn.example.test/b1', statut: 'actif' },
+    ]);
+    const nsId = storage.upsertFilm(
+      'Naruto Shippuden — 01 VOSTFR',
+      null,
+      'https://source.example.test/anime/naruto-shippuden/ep-01-vostfr/',
+      null,
+    );
+    storage.saveLecteurs(nsId, [
+      { nom_serveur: 'Serveur 1', langue: 'VOSTFR', url_iframe: 'https://cdn.example.test/ns1', statut: 'actif' },
+    ]);
+    const nId = storage.upsertFilm(
+      'Naruto — 01 VOSTFR',
+      null,
+      'https://source.example.test/anime/naruto/ep-01-vostfr/',
+      null,
+    );
+    storage.saveLecteurs(nId, [
+      { nom_serveur: 'Serveur 1', langue: 'VOSTFR', url_iframe: 'https://cdn.example.test/n1', statut: 'actif' },
+    ]);
+
+    const narutoSearch = storage.queryCatalogPaginated({ search: 'Naruto', page: 1, pageSize: 10 });
+    assert.deepEqual(
+      narutoSearch.films.map((f) => f.titre_serie),
+      ['Naruto', 'Naruto Shippuden', 'Boruto: Naruto Next Generations'],
+    );
   });
 });
 
@@ -423,3 +457,54 @@ test('syncLecteurStatusesBatchToSupabase bulk-patches unchanged statuses and upd
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('getUrlLastmodMap excludes 0-lecteur shells and enforces verifiedAfterIso deploy epoch', () => {
+  return withTempStorage((storage) => {
+    const emptyUrl = 'https://source.example.test/anime/boruto/boruto-48-vostfr/';
+    storage.upsertFilm('Boruto — 48 VOSTFR', null, emptyUrl, '2026-12-04T00:00:00Z');
+
+    const freshUrl = 'https://source.example.test/anime/naruto/naruto-01-vostfr/';
+    const freshId = storage.upsertFilm('Naruto — 01 VOSTFR', null, freshUrl, '2026-12-04T11:00:00Z');
+    storage.saveLecteurs(freshId, [
+      { nom_serveur: 'Serveur 1 · Vidzy', langue: 'VOSTFR', url_iframe: 'https://cdn.example.test/naruto-1', statut: 'actif' },
+    ]);
+
+    const allMap = storage.getUrlLastmodMap();
+    assert.equal(allMap.has(emptyUrl), false);
+    assert.equal(allMap.has(freshUrl), true);
+
+    const futureEpoch = new Date(Date.now() + 60_000).toISOString();
+    const afterFutureMap = storage.getUrlLastmodMap(futureEpoch);
+    assert.equal(afterFutureMap.has(freshUrl), false);
+
+    const pastEpoch = '2020-01-01T00:00:00.000Z';
+    const afterPastMap = storage.getUrlLastmodMap(pastEpoch);
+    assert.equal(afterPastMap.has(freshUrl), true);
+  });
+});
+
+test('listEmptyFilmUrls and purgeEmptyFilmsLocal remove 0-lecteur real films while keeping valid and demo films', () => {
+  return withTempStorage((storage) => {
+    const orphanRealUrl = 'https://voiranime.example.org/anime/boruto/boruto-49-vostfr/';
+    const validRealUrl = 'https://voiranime.example.org/anime/naruto-shippuden/naruto-shippuden-01-vostfr/';
+    const orphanDemoUrl = 'https://demo.example.test/anime/demo-empty/';
+
+    storage.upsertFilm('Boruto — 49 VOSTFR', null, orphanRealUrl, null);
+    storage.upsertFilm('Demo Empty', null, orphanDemoUrl, null);
+    const validId = storage.upsertFilm('Naruto Shippuden — 01 VOSTFR', null, validRealUrl, null);
+    storage.saveLecteurs(validId, [
+      { nom_serveur: 'Serveur 1 · Vidmoly', langue: 'VOSTFR', url_iframe: 'https://cdn.example.org/ns-1', statut: 'actif' },
+    ]);
+
+    assert.deepEqual(storage.listEmptyFilmUrls(true), [orphanRealUrl]);
+    const purged = storage.purgeEmptyFilmsLocal(true);
+    assert.equal(purged, 1);
+    assert.deepEqual(storage.listEmptyFilmUrls(true), []);
+
+    const remainingCatalog = storage.queryCatalogPaginated({ page: 1, pageSize: 50 });
+    assert.ok(remainingCatalog.films.some((f) => f.url_source === validRealUrl));
+    assert.ok(remainingCatalog.films.some((f) => f.url_source === orphanDemoUrl));
+    assert.ok(!remainingCatalog.films.some((f) => f.url_source === orphanRealUrl));
+  });
+});
+

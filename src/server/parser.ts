@@ -182,6 +182,12 @@ const SITEMAP_ALLOW_TOKENS = [
   'tv-sitemap',
   'animes-sitemap',
   'anime-sitemap',
+  'dramas-sitemap',
+  'drama-sitemap',
+  'videos-sitemap',
+  'video-sitemap',
+  'vod-sitemap',
+  'wp-sitemap-posts',
   'post-sitemap',
   'posts-sitemap',
 ];
@@ -190,6 +196,8 @@ const SERIES_VITRINE_SITEMAP_TOKENS = ['wp-manga-sitemap', 'manga-sitemap'];
 
 const SITEMAP_DENY_TOKENS = [
   'page-sitemap',
+  'wp-sitemap-posts-page',
+  'wp-sitemap-taxonomies',
   'category-sitemap',
   'post_tag-sitemap',
   'tag-sitemap',
@@ -369,8 +377,8 @@ export function parseSitemapIndex(xmlText: string): string[] {
     }
   }
 
-  if (preferred.length > 0) return preferred;
-  if (vitrines.length > 0) return vitrines;
+  if (preferred.length > 0) return [...preferred, ...fallback];
+  if (vitrines.length > 0) return [...vitrines, ...fallback];
   return fallback;
 }
 
@@ -668,6 +676,16 @@ export function classifyAndNormalizeMedia(params: {
     .replace(/\s+/g, ' ')
     .trim();
 
+  if (episode !== null) {
+    const trailingSpaceEpMatch = baseTitle.match(/^(.*\S)\s+(\d{1,4})$/);
+    if (trailingSpaceEpMatch && Number(trailingSpaceEpMatch[2]) === episode) {
+      const candidatePrefix = trailingSpaceEpMatch[1].trim();
+      if (candidatePrefix.length >= 2) {
+        baseTitle = candidatePrefix;
+      }
+    }
+  }
+
   if (!baseTitle) {
     try {
       const parsedUrl = new URL(params.url);
@@ -820,14 +838,41 @@ export function sortLecteursDeterministically<
   });
 }
 
+export function parseUtcTimestampMs(raw: string | null | undefined): number | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  const normalized =
+    /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}Z`
+      : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 export function extractIframeFromPayload(payload: unknown): string | null {
   if (typeof payload === 'string') {
-    const trimmed = payload.trim();
+    const trimmed = payload.replace(/\\\//g, '/').trim();
     if (!trimmed) return null;
 
     if (trimmed.toLowerCase().includes('<iframe')) {
       const $ = cheerio.load(trimmed);
-      const src = $('iframe').first().attr('src') || $('iframe').first().attr('data-src');
+      const iframe = $('iframe').first();
+      const src =
+        iframe.attr('src') ||
+        iframe.attr('data-src') ||
+        iframe.attr('data-lazy-src') ||
+        iframe.attr('data-litespeed-src');
+      if (src) {
+        const cleanSrc = src.trim();
+        return cleanSrc.startsWith('//') ? `https:${cleanSrc}` : cleanSrc;
+      }
+    }
+
+    if (trimmed.toLowerCase().includes('<source') || trimmed.toLowerCase().includes('<embed')) {
+      const $ = cheerio.load(trimmed);
+      const src =
+        $('embed').first().attr('src') ||
+        $('source').first().attr('src');
       if (src) {
         const cleanSrc = src.trim();
         return cleanSrc.startsWith('//') ? `https:${cleanSrc}` : cleanSrc;
@@ -872,29 +917,88 @@ export interface MadaraChapterSourceItem {
   iframeUrl: string;
 }
 
+function addMadaraSourceCandidate(
+  results: MadaraChapterSourceItem[],
+  seenUrls: Set<string>,
+  itemLabel: string,
+  rawPayload: unknown,
+): void {
+  const iframeUrl = extractIframeFromPayload(rawPayload);
+  if (!iframeUrl || isIgnoredIframeUrl(iframeUrl) || seenUrls.has(iframeUrl)) return;
+  seenUrls.add(iframeUrl);
+  results.push({
+    serverLabel: `Serveur ${results.length + 1}`,
+    itemLabel: itemLabel.replace(/\s+/g, ' ').trim() || `Lecteur ${results.length + 1}`,
+    iframeUrl,
+  });
+}
+
 export function extractMadaraChapterSources(html: string): MadaraChapterSourceItem[] {
-  const match = (html || '').match(/var\s+thisChapterSources\s*=\s*(\{[\s\S]*?\})\s*;/i);
-  if (!match) return [];
-
-  let parsedObj: Record<string, unknown>;
-  try {
-    parsedObj = JSON.parse(match[1]) as Record<string, unknown>;
-  } catch {
-    return [];
-  }
-
+  const sourceHtml = html || '';
   const results: MadaraChapterSourceItem[] = [];
-  const entries = Object.entries(parsedObj);
-  for (let i = 0; i < entries.length; i += 1) {
-    const [label, rawHtml] = entries[i];
-    const iframeUrl = extractIframeFromPayload(rawHtml);
-    if (!iframeUrl || isIgnoredIframeUrl(iframeUrl)) continue;
-    results.push({
-      serverLabel: `Serveur ${i + 1}`,
-      itemLabel: label.replace(/\s+/g, ' ').trim(),
-      iframeUrl,
-    });
+  const seenUrls = new Set<string>();
+
+  // 1. Blocs objet complets : var/let/const/window. thisChapterSources / chapterSources / chapter_sources = {...}
+  const objBlockRegex =
+    /(?:var|let|const|window\.)?\s*(?:thisChapterSources|chapterSources|chapter_sources)\s*=\s*(\{[\s\S]*?\})\s*(?:;|<\/script>|$)/gi;
+  let blockMatch: RegExpExecArray | null;
+  while ((blockMatch = objBlockRegex.exec(sourceHtml)) !== null) {
+    const objLiteral = blockMatch[1];
+    let parsedObj: Record<string, unknown> | null = null;
+    try {
+      parsedObj = JSON.parse(objLiteral) as Record<string, unknown>;
+    } catch {
+      parsedObj = null;
+    }
+
+    if (parsedObj && typeof parsedObj === 'object') {
+      for (const [label, rawHtml] of Object.entries(parsedObj)) {
+        addMadaraSourceCandidate(results, seenUrls, label, rawHtml);
+      }
+    } else {
+      // Fallback pour objets JS avec guillemets simples ou virgules finales
+      const pairRegex = /(['"])([^'"\\]+)\1\s*:\s*(['"])((?:\\.|(?!\3)[\s\S])*)\3/g;
+      let pairMatch: RegExpExecArray | null;
+      while ((pairMatch = pairRegex.exec(objLiteral)) !== null) {
+        const label = pairMatch[2];
+        const rawVal = pairMatch[4]
+          .replace(/\\"/g, '"')
+          .replace(/\\'/g, "'")
+          .replace(/\\\//g, '/');
+        addMadaraSourceCandidate(results, seenUrls, label, rawVal);
+      }
+    }
   }
+
+  // 2. Affectations incrémentales : thisChapterSources["LECTEUR X"] = "<iframe ...>";
+  const assignRegex =
+    /(?:thisChapterSources|chapterSources|chapter_sources)\s*\[\s*(['"])([^'"\\]+)\1\s*\]\s*=\s*(['"])((?:\\.|(?!\3)[\s\S])*)\3/gi;
+  let assignMatch: RegExpExecArray | null;
+  while ((assignMatch = assignRegex.exec(sourceHtml)) !== null) {
+    const label = assignMatch[2];
+    const rawVal = assignMatch[4]
+      .replace(/\\"/g, '"')
+      .replace(/\\'/g, "'")
+      .replace(/\\\//g, '/');
+    addMadaraSourceCandidate(results, seenUrls, label, rawVal);
+  }
+
+  // 3. Fallback base64 atob("...") contenant une iframe ou URL embed
+  if (results.length === 0) {
+    const atobRegex = /atob\(\s*(['"])([A-Za-z0-9+/=]{16,4096})\1\s*\)/g;
+    let atobMatch: RegExpExecArray | null;
+    while ((atobMatch = atobRegex.exec(sourceHtml)) !== null) {
+      try {
+        const decoded = Buffer.from(atobMatch[2], 'base64').toString('utf8');
+        if (decoded.toLowerCase().includes('<iframe') || /^https?:\/\//i.test(decoded.trim())) {
+          addMadaraSourceCandidate(results, seenUrls, 'Lecteur JS', decoded);
+        }
+      } catch {
+        // Ignorer base64 invalide
+      }
+    }
+  }
+
   return results;
 }
 

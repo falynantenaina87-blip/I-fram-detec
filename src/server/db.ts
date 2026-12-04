@@ -4,6 +4,7 @@ import {
   classifyAndNormalizeMedia,
   normalizeLanguage,
   normalizePlayerInfo,
+  parseUtcTimestampMs,
   sortLecteursDeterministically,
   type MediaType,
   type SitemapEntry,
@@ -378,26 +379,92 @@ export class MovieStorage {
   }
 
   private nowIso(): string {
-    return new Date().toISOString().replace('T', ' ').slice(0, 19);
+    return new Date().toISOString();
   }
 
   needsUpdate(urlSource: string, lastmod: string | null): boolean {
-    const stmt = this.db.prepare('SELECT id, lastmod FROM films WHERE url_source = ?');
+    const stmt = this.db.prepare(
+      `SELECT f.id, f.lastmod
+       FROM films f
+       WHERE f.url_source = ?
+         AND EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id)`,
+    );
     const row = stmt.get(urlSource) as { id: number; lastmod: string | null } | undefined;
     if (!row) return true;
     if (lastmod && row.lastmod !== lastmod) return true;
     return false;
   }
 
-  getUrlLastmodMap(): Map<string, string | null> {
+  getUrlLastmodMap(verifiedAfterIso?: string | null): Map<string, string | null> {
+    const cutoffMs = verifiedAfterIso ? parseUtcTimestampMs(verifiedAfterIso) : null;
     const rows = this.db
-      .prepare('SELECT url_source, lastmod FROM films')
-      .all() as Array<{ url_source: string; lastmod: string | null }>;
+      .prepare(
+        `SELECT f.url_source, f.lastmod, MAX(l.date_verification) AS max_verif
+         FROM films f
+         JOIN lecteurs l ON l.film_id = f.id
+         GROUP BY f.id`,
+      )
+      .all() as Array<{ url_source: string; lastmod: string | null; max_verif: string | null }>;
     const map = new Map<string, string | null>();
     for (const r of rows) {
+      if (cutoffMs !== null) {
+        const verifMs = parseUtcTimestampMs(r.max_verif);
+        if (verifMs === null || verifMs < cutoffMs) {
+          continue;
+        }
+      }
       map.set(r.url_source, r.lastmod);
     }
     return map;
+  }
+
+  listEmptyFilmUrls(excludeDemo = true): string[] {
+    const demoCond = excludeDemo ? "AND f.url_source NOT LIKE '%.example.test%'" : '';
+    const rows = this.db
+      .prepare(
+        `SELECT f.url_source
+         FROM films f
+         WHERE NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id) ${demoCond}`,
+      )
+      .all() as Array<{ url_source: string }>;
+    return rows.map((r) => r.url_source);
+  }
+
+  purgeEmptyFilmsLocal(excludeDemo = true): number {
+    const demoCond = excludeDemo ? "AND films.url_source NOT LIKE '%.example.test%'" : '';
+    const res = this.db
+      .prepare(
+        `DELETE FROM films
+         WHERE NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = films.id) ${demoCond}`,
+      )
+      .run();
+    return Number(res.changes || 0);
+  }
+
+  async deleteFilmsByUrlSourcesFromSupabase(urlSources: string[]): Promise<number> {
+    if (!this.supabaseUrl || !this.supabaseKey || urlSources.length === 0) return 0;
+    let deletedCount = 0;
+    for (let i = 0; i < urlSources.length; i += 25) {
+      const slice = urlSources.slice(i, i + 25).filter(Boolean);
+      if (slice.length === 0) continue;
+      const inList = slice.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
+      try {
+        const resp = await fetch(
+          `${this.supabaseUrl}/rest/v1/films?url_source=in.(${encodeURIComponent(inList)})`,
+          {
+            method: 'DELETE',
+            headers: this.supabaseHeaders('return=minimal'),
+            signal: AbortSignal.timeout(15000),
+          },
+        );
+        if (resp.ok) {
+          deletedCount += slice.length;
+        }
+      } catch {
+        // Non-bloquant
+      }
+    }
+    return deletedCount;
   }
 
   upsertFilm(
@@ -736,18 +803,32 @@ export class MovieStorage {
       `);
       const selectLocalFilmIdStmt = this.db.prepare('SELECT id FROM films WHERE url_source = ?');
 
-      for (let page = 0; page < maxPages; page += 1) {
-        const offset = page * pageSize;
-        const resp = await fetch(
-          `${this.supabaseUrl}/rest/v1/films?select=id,media_type,titre,titre_serie,saison,episode,code_episode,annee,slug,cle_tri,tmdb_id,url_source,lastmod,date_ajout&order=id.asc&limit=${pageSize}&offset=${offset}`,
-          { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(20000) },
-        );
-        if (!resp.ok) {
-          if (offset === 0) {
-            throw new Error(`HTTP ${resp.status}`);
+      const fetchSupabasePageWithRetry = async (url: string): Promise<Response> => {
+        const backoffMs = [400, 1200, 2500];
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
+          try {
+            const resp = await fetch(url, {
+              headers: this.supabaseHeaders(),
+              signal: AbortSignal.timeout(25000),
+            });
+            if (resp.ok) return resp;
+            lastErr = new Error(`HTTP ${resp.status}`);
+          } catch (err) {
+            lastErr = err;
           }
-          break;
+          if (attempt < backoffMs.length - 1) {
+            await new Promise((r) => setTimeout(r, backoffMs[attempt]));
+          }
         }
+        throw lastErr instanceof Error ? lastErr : new Error('Erreur réseau Supabase');
+      };
+
+      let lastFilmRemoteId = 0;
+      for (let page = 0; page < maxPages; page += 1) {
+        const filterPart = lastFilmRemoteId > 0 ? `id=gt.${lastFilmRemoteId}&` : '';
+        const filmsFetchUrl = `${this.supabaseUrl}/rest/v1/films?${filterPart}select=id,media_type,titre,titre_serie,saison,episode,code_episode,annee,slug,cle_tri,tmdb_id,url_source,lastmod,date_ajout&order=id.asc&limit=${pageSize}`;
+        const resp = await fetchSupabasePageWithRetry(filmsFetchUrl);
         const batch = (await resp.json().catch(() => [])) as Array<{
           id: number;
           media_type?: MediaType;
@@ -833,9 +914,11 @@ export class MovieStorage {
         this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
         this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
-        if (batch.length < pageSize) {
+        const tailFilm = batch[batch.length - 1];
+        if (batch.length < pageSize || typeof tailFilm?.id !== 'number') {
           break;
         }
+        lastFilmRemoteId = tailFilm.id;
       }
 
       this.checkpointWal();
@@ -851,16 +934,13 @@ export class MovieStorage {
           date_verification = excluded.date_verification
       `);
 
+      let lastLecteurRemoteId = 0;
       for (let page = 0; page < maxPages; page += 1) {
-        const offset = page * pageSize;
-        const resp = await fetch(
-          `${this.supabaseUrl}/rest/v1/lecteurs?select=film_id,nom_serveur,fournisseur,langue,url_iframe,statut,date_verification&order=id.asc&limit=${pageSize}&offset=${offset}`,
-          { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(20000) },
-        );
-        if (!resp.ok) {
-          break;
-        }
+        const filterPart = lastLecteurRemoteId > 0 ? `id=gt.${lastLecteurRemoteId}&` : '';
+        const lectFetchUrl = `${this.supabaseUrl}/rest/v1/lecteurs?${filterPart}select=id,film_id,nom_serveur,fournisseur,langue,url_iframe,statut,date_verification&order=id.asc&limit=${pageSize}`;
+        const resp = await fetchSupabasePageWithRetry(lectFetchUrl);
         const batch = (await resp.json().catch(() => [])) as Array<{
+          id?: number;
           film_id: number;
           nom_serveur: string;
           fournisseur?: string | null;
@@ -916,9 +996,11 @@ export class MovieStorage {
         this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
         this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
-        if (batch.length < pageSize) {
+        const tailLecteur = batch[batch.length - 1];
+        if (batch.length < pageSize || typeof tailLecteur?.id !== 'number') {
           break;
         }
+        lastLecteurRemoteId = tailLecteur.id;
       }
 
       this.checkpointWal();
@@ -940,13 +1022,17 @@ export class MovieStorage {
             'INSERT OR REPLACE INTO sitemap_entries (url, lastmod) VALUES (?, ?)',
           );
 
+          let lastSitemapUrl: string | null = null;
           for (let page = 0; page < maxPages; page += 1) {
-            const offset = page * pageSize;
-            const smResp = await fetch(
-              `${this.supabaseUrl}/rest/v1/sitemap_entries?select=url,lastmod&order=url.asc&limit=${pageSize}&offset=${offset}`,
-              { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(20000) },
-            );
-            if (!smResp.ok) break;
+            const filterPart = lastSitemapUrl ? `url=gt.${encodeURIComponent(lastSitemapUrl)}&` : '';
+            let smResp: Response | null = null;
+            try {
+              smResp = await fetchSupabasePageWithRetry(
+                `${this.supabaseUrl}/rest/v1/sitemap_entries?${filterPart}select=url,lastmod&order=url.asc&limit=${pageSize}`,
+              );
+            } catch {
+              break;
+            }
             const smBatch = (await smResp.json().catch(() => [])) as Array<{
               url: string;
               lastmod: string | null;
@@ -968,7 +1054,9 @@ export class MovieStorage {
               this.db.exec('ROLLBACK');
               throw innerErr;
             }
-            if (smBatch.length < pageSize) break;
+            const tailSm = smBatch[smBatch.length - 1];
+            if (smBatch.length < pageSize || !tailSm?.url) break;
+            lastSitemapUrl = tailSm.url;
           }
 
           if (restoredSitemaps > 0 && meta) {
@@ -1688,7 +1776,7 @@ export class MovieStorage {
   } {
     const safePageSize = Math.max(1, Math.min(500, Math.round(Number(options.pageSize) || 100)));
     const requestedPage = Math.max(1, Math.round(Number(options.page) || 1));
-    const { filmWhereSql, filmParams, lectWhereSql, lectParams } =
+    const { filmWhereSql, filmParams, lectWhereSql, lectParams, search } =
       this.buildCatalogFilterSql(options);
 
     const totalFilmsRow = this.db
@@ -1714,14 +1802,24 @@ export class MovieStorage {
       return { films: [], totalFilms: 0, totalLecteurs: 0, page: 1, pageSize: safePageSize, totalPages: 1 };
     }
 
+    const orderClause = search
+      ? `CASE
+           WHEN LOWER(COALESCE(f.titre_serie, f.titre)) = LOWER(?) THEN 0
+           WHEN LOWER(COALESCE(f.titre_serie, f.titre)) LIKE LOWER(?) THEN 1
+           WHEN LOWER(f.titre) LIKE LOWER(?) THEN 2
+           ELSE 3
+         END ASC, COALESCE(f.cle_tri, f.titre) ASC, f.id ASC`
+      : 'COALESCE(f.cle_tri, f.titre) ASC, f.id ASC';
+    const orderParams = search ? [search, `${search}%`, `%${search}%`] : [];
+
     const films = this.db
       .prepare(
         `SELECT f.* FROM films f
          WHERE ${filmWhereSql}
-         ORDER BY COALESCE(f.cle_tri, f.titre) ASC, f.id ASC
+         ORDER BY ${orderClause}
          LIMIT ? OFFSET ?`,
       )
-      .all(...filmParams, safePageSize, offset) as unknown as FilmRecord[];
+      .all(...filmParams, ...orderParams, safePageSize, offset) as unknown as FilmRecord[];
 
     if (films.length === 0) {
       return { films: [], totalFilms, totalLecteurs, page, pageSize: safePageSize, totalPages };
@@ -1779,7 +1877,7 @@ export class MovieStorage {
   } {
     const safePageSize = Math.max(1, Math.min(500, Math.round(Number(options.pageSize) || 100)));
     const requestedPage = Math.max(1, Math.round(Number(options.page) || 1));
-    const { filmWhereSql, filmParams, lectWhereSql, lectParams } =
+    const { filmWhereSql, filmParams, lectWhereSql, lectParams, search } =
       this.buildCatalogFilterSql(options);
 
     const totalFilmsRow = this.db
@@ -1805,6 +1903,16 @@ export class MovieStorage {
       return { links: [], totalFilms, totalLecteurs: 0, page: 1, pageSize: safePageSize, totalPages: 1 };
     }
 
+    const linkOrderPrefix = search
+      ? `CASE
+           WHEN LOWER(COALESCE(f.titre_serie, f.titre)) = LOWER(?) THEN 0
+           WHEN LOWER(COALESCE(f.titre_serie, f.titre)) LIKE LOWER(?) THEN 1
+           WHEN LOWER(f.titre) LIKE LOWER(?) THEN 2
+           ELSE 3
+         END ASC, `
+      : '';
+    const linkOrderParams = search ? [search, `${search}%`, `%${search}%`] : [];
+
     const joinedRows = this.db
       .prepare(
         `SELECT
@@ -1820,11 +1928,11 @@ export class MovieStorage {
          FROM lecteurs l
          JOIN films f ON f.id = l.film_id
          WHERE ${filmWhereSql} AND ${lectWhereSql}
-         ORDER BY COALESCE(f.cle_tri, f.titre) ASC, f.id ASC,
+         ORDER BY ${linkOrderPrefix}COALESCE(f.cle_tri, f.titre) ASC, f.id ASC,
            CASE WHEN l.statut = 'actif' THEN 0 ELSE 1 END ASC, l.id ASC
          LIMIT ? OFFSET ?`,
       )
-      .all(...filmParams, ...lectParams, safePageSize, offset) as Array<Record<string, unknown>>;
+      .all(...filmParams, ...lectParams, ...linkOrderParams, safePageSize, offset) as Array<Record<string, unknown>>;
 
     const links = joinedRows.map((r) => ({
       film: {
@@ -2496,6 +2604,38 @@ export class MovieStorage {
     }
     try {
       const upsertHeaders = this.supabaseHeaders('resolution=merge-duplicates,return=minimal');
+      const chunkSize = 1000;
+      let syncedCount = 0;
+      for (let i = 0; i < entries.length; i += chunkSize) {
+        const slice = entries.slice(i, i + chunkSize).map((e) => ({
+          url: e.url,
+          lastmod: e.lastmod ?? null,
+        }));
+        let resp: Response | null = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          resp = await fetch(`${this.supabaseUrl}/rest/v1/sitemap_entries?on_conflict=url`, {
+            method: 'POST',
+            headers: upsertHeaders,
+            body: JSON.stringify(slice),
+            signal: AbortSignal.timeout(25000),
+          }).catch(() => null);
+          if (resp?.ok) break;
+          if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
+        }
+        if (!resp || !resp.ok) {
+          const body = resp ? await resp.text().catch(() => '') : '';
+          const status = resp?.status ?? 0;
+          const missingTable = status === 404 || body.includes('PGRST205');
+          return {
+            synced: false,
+            count: syncedCount,
+            missingTable,
+            error: `Supabase sitemap_entries HTTP ${status || 'Network'}`,
+          };
+        }
+        syncedCount += slice.length;
+      }
+
       const metaResp = await fetch(`${this.supabaseUrl}/rest/v1/sitemap_meta?on_conflict=id`, {
         method: 'POST',
         headers: upsertHeaders,
@@ -2513,36 +2653,10 @@ export class MovieStorage {
         const missingTable = metaResp.status === 404 || body.includes('PGRST205');
         return {
           synced: false,
-          count: 0,
+          count: syncedCount,
           missingTable,
           error: `Supabase sitemap_meta HTTP ${metaResp.status}`,
         };
-      }
-
-      const chunkSize = 1000;
-      let syncedCount = 0;
-      for (let i = 0; i < entries.length; i += chunkSize) {
-        const slice = entries.slice(i, i + chunkSize).map((e) => ({
-          url: e.url,
-          lastmod: e.lastmod ?? null,
-        }));
-        const resp = await fetch(`${this.supabaseUrl}/rest/v1/sitemap_entries?on_conflict=url`, {
-          method: 'POST',
-          headers: upsertHeaders,
-          body: JSON.stringify(slice),
-          signal: AbortSignal.timeout(20000),
-        });
-        if (!resp.ok) {
-          const body = await resp.text().catch(() => '');
-          const missingTable = resp.status === 404 || body.includes('PGRST205');
-          return {
-            synced: false,
-            count: syncedCount,
-            missingTable,
-            error: `Supabase sitemap_entries HTTP ${resp.status}`,
-          };
-        }
-        syncedCount += slice.length;
       }
 
       return { synced: true, count: syncedCount };

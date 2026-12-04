@@ -475,6 +475,16 @@ export default function App() {
     }
   };
 
+  const handleReanalyzeAll = async () => {
+    const res = await postAction('/api/robots/reanalyze-all');
+    if (res) {
+      setBanner({
+        kind: 'info',
+        message: 'Ré-analyse complète depuis zéro lancée (Sitemaps + tout le catalogue).',
+      });
+    }
+  };
+
   const handleMarkNotificationsRead = async () => {
     await fetch('/api/notifications/read-all', { method: 'POST' });
     await fetchConfigAndRobotStatus();
@@ -633,6 +643,7 @@ export default function App() {
             onTestSingleMovie={handleTestSingleMovie}
             onUpdateAutopilot={handleUpdateAutopilot}
             onRunAutopilotNow={handleRunAutopilotNow}
+            onReanalyzeAll={handleReanalyzeAll}
             onMarkNotificationsRead={handleMarkNotificationsRead}
             onClearNotifications={handleClearNotifications}
           />

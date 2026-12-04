@@ -63,6 +63,7 @@ interface RobotsWorkspaceProps {
     delay_max_sec?: number;
   }) => Promise<void>;
   onRunAutopilotNow: () => Promise<void>;
+  onReanalyzeAll: () => Promise<void>;
   onMarkNotificationsRead: () => Promise<void>;
   onClearNotifications: () => Promise<void>;
 }
@@ -127,6 +128,7 @@ export function RobotsWorkspace({
   onTestSingleMovie,
   onUpdateAutopilot,
   onRunAutopilotNow,
+  onReanalyzeAll,
   onMarkNotificationsRead,
   onClearNotifications,
 }: RobotsWorkspaceProps) {
@@ -218,6 +220,15 @@ export function RobotsWorkspace({
     setAutopilotBusy(true);
     try {
       await onRunAutopilotNow();
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
+  const handleReanalyzeAllClick = async () => {
+    setAutopilotBusy(true);
+    try {
+      await onReanalyzeAll();
     } finally {
       setAutopilotBusy(false);
     }
@@ -465,30 +476,41 @@ export function RobotsWorkspace({
               </div>
             </div>
 
-            <div className="mt-6 flex flex-col gap-2 sm:flex-row">
+            <div className="mt-6 space-y-2">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={handleToggleAutopilot}
+                  disabled={autopilotBusy}
+                  className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {autopilot.enabled ? 'Mettre en pause' : 'Activer 24/7'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRunCycleNow}
+                  disabled={isBusy || autopilotBusy}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw
+                    className={`h-4 w-4 ${autopilot.runningCycle ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {autopilot.runningCycle
+                      ? 'Cycle autonome en cours...'
+                      : 'Exécuter un cycle maintenant'}
+                  </span>
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={handleToggleAutopilot}
-                disabled={autopilotBusy}
-                className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
-              >
-                {autopilot.enabled ? 'Mettre en pause' : 'Activer 24/7'}
-              </button>
-              <button
-                type="button"
-                onClick={handleRunCycleNow}
+                onClick={handleReanalyzeAllClick}
                 disabled={isBusy || autopilotBusy}
-                className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2 text-xs font-medium text-blue-900 transition-colors hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <RefreshCw
-                  className={`h-4 w-4 ${autopilot.runningCycle ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>
-                  {autopilot.runningCycle
-                    ? 'Cycle autonome en cours...'
-                    : 'Exécuter un cycle maintenant'}
-                </span>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Tout réanalyser depuis zéro (Sitemaps + Catalogue complet)</span>
               </button>
             </div>
           </article>
