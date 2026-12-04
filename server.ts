@@ -166,73 +166,142 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/catalog/export', (req: Request, res: Response) => {
+  const yieldToEventLoop = (): Promise<void> =>
+    new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+
+  const writeChunkWithBackpressure = async (
+    res: Response,
+    chunk: string,
+    isAborted: () => boolean,
+  ): Promise<boolean> => {
+    if (isAborted() || res.writableEnded || res.destroyed) return false;
+    const ok = res.write(chunk);
+    if (!ok) {
+      await new Promise<void>((resolve) => {
+        const cleanup = () => {
+          res.off('drain', onReady);
+          res.off('close', onReady);
+          res.off('error', onReady);
+        };
+        const onReady = () => {
+          cleanup();
+          resolve();
+        };
+        res.once('drain', onReady);
+        res.once('close', onReady);
+        res.once('error', onReady);
+      });
+    }
+    return !isAborted() && !res.writableEnded && !res.destroyed;
+  };
+
+  app.get('/api/catalog/export', async (req: Request, res: Response) => {
     const format = req.query.format === 'csv' ? 'csv' : 'json';
     const search = typeof req.query.search === 'string' ? req.query.search : '';
     const langue = typeof req.query.langue === 'string' ? req.query.langue : 'Toutes';
     const statut = typeof req.query.statut === 'string' ? req.query.statut : 'Tous';
     const mediaType = typeof req.query.type === 'string' ? req.query.type : 'Tous';
 
-    if (format === 'json') {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="catalogue_lecteurs.json"');
-      res.write('[\n');
-      let first = true;
+    let aborted = false;
+    res.setTimeout(0);
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        aborted = true;
+      }
+    });
+    res.on('error', () => {
+      aborted = true;
+    });
+
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Accel-Buffering', 'no');
+
+      if (format === 'json') {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="catalogue_lecteurs.json"');
+
+        if (!(await writeChunkWithBackpressure(res, '[\n', () => aborted))) return;
+        let first = true;
+        for (const chunk of storage.iterateJoinedRowChunks(
+          { search, langue, statut, mediaType },
+          250,
+        )) {
+          if (aborted) return;
+          const serialized = chunk.map((row) => JSON.stringify(row)).join(',\n');
+          if (serialized) {
+            const payload = `${first ? '' : ',\n'}${serialized}`;
+            first = false;
+            if (!(await writeChunkWithBackpressure(res, payload, () => aborted))) return;
+          }
+          await yieldToEventLoop();
+        }
+        if (!aborted && !res.writableEnded && !res.destroyed) {
+          res.end('\n]');
+        }
+        return;
+      }
+
+      const headers = [
+        'film_id',
+        'media_type',
+        'titre',
+        'titre_serie',
+        'saison',
+        'episode',
+        'code_episode',
+        'annee',
+        'slug',
+        'cle_tri',
+        'tmdb_id',
+        'url_source',
+        'lastmod',
+        'date_ajout',
+        'nom_serveur',
+        'fournisseur',
+        'langue',
+        'url_iframe',
+        'statut',
+        'date_verification',
+      ];
+      const escapeCsv = (val: unknown): string => {
+        const str = val == null ? '' : String(val);
+        return `"${str.replace(/"/g, '""')}"`;
+      };
+
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="catalogue_lecteurs.csv"');
+      if (!(await writeChunkWithBackpressure(res, `${headers.join(',')}\n`, () => aborted))) return;
+
       for (const chunk of storage.iterateJoinedRowChunks(
         { search, langue, statut, mediaType },
-        500,
+        250,
       )) {
-        for (const row of chunk) {
-          res.write(`${first ? '' : ',\n'}${JSON.stringify(row)}`);
-          first = false;
+        if (aborted) return;
+        const csvBlock = chunk
+          .map((row) => headers.map((h) => escapeCsv(row[h])).join(','))
+          .join('\n');
+        if (csvBlock) {
+          if (!(await writeChunkWithBackpressure(res, `${csvBlock}\n`, () => aborted))) return;
         }
+        await yieldToEventLoop();
       }
-      res.end('\n]');
-      return;
-    }
-
-    const headers = [
-      'film_id',
-      'media_type',
-      'titre',
-      'titre_serie',
-      'saison',
-      'episode',
-      'code_episode',
-      'annee',
-      'slug',
-      'cle_tri',
-      'tmdb_id',
-      'url_source',
-      'lastmod',
-      'date_ajout',
-      'nom_serveur',
-      'fournisseur',
-      'langue',
-      'url_iframe',
-      'statut',
-      'date_verification',
-    ];
-    const escapeCsv = (val: unknown): string => {
-      const str = val == null ? '' : String(val);
-      return `"${str.replace(/"/g, '""')}"`;
-    };
-
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="catalogue_lecteurs.csv"');
-    res.write(`${headers.join(',')}\n`);
-    for (const chunk of storage.iterateJoinedRowChunks(
-      { search, langue, statut, mediaType },
-      500,
-    )) {
-      const csvBlock = chunk
-        .map((row) => headers.map((h) => escapeCsv(row[h])).join(','))
-        .join('\n');
-      if (csvBlock) {
-        res.write(`${csvBlock}\n`);
+      if (!aborted && !res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } catch (err) {
+      console.error('[MediaIndex] Erreur export catalogue :', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Erreur export catalogue',
+        });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
       }
     }
-    res.end();
   });
 
   app.post('/api/catalog/seed-demo', (_req: Request, res: Response) => {
@@ -250,19 +319,58 @@ async function startServer(): Promise<void> {
     res.json(orchestrator.getStatusSnapshot());
   });
 
-  app.get('/api/robots/sitemap/export', (_req: Request, res: Response) => {
-    const payload = orchestrator.getDiscoveredSitemapPayload();
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="sitemap_cache.json"');
-    res.write(
-      `{"subSitemapsCount":${JSON.stringify(payload.subSitemapsCount)},"lastDiscoveredAt":${JSON.stringify(
-        payload.lastDiscoveredAt,
-      )},"entries":[`,
-    );
-    for (let i = 0; i < payload.entries.length; i += 1) {
-      res.write(`${i === 0 ? '' : ','}${JSON.stringify(payload.entries[i])}`);
+  app.get('/api/robots/sitemap/export', async (_req: Request, res: Response) => {
+    let aborted = false;
+    res.setTimeout(0);
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        aborted = true;
+      }
+    });
+    res.on('error', () => {
+      aborted = true;
+    });
+
+    try {
+      const meta = orchestrator.getDiscoveredSitemapExportMeta();
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="sitemap_cache.json"');
+
+      const headerChunk = `{"subSitemapsCount":${JSON.stringify(meta.subSitemapsCount)},"lastDiscoveredAt":${JSON.stringify(
+        meta.lastDiscoveredAt,
+      )},"entries":[`;
+      if (!(await writeChunkWithBackpressure(res, headerChunk, () => aborted))) return;
+
+      const batchSize = 500;
+      let first = true;
+      for (let offset = 0; offset < meta.totalEntries; offset += batchSize) {
+        if (aborted) return;
+        const slice = orchestrator.getDiscoveredSitemapSlice(offset, batchSize);
+        if (slice.length > 0) {
+          const serialized = slice.map((entry) => JSON.stringify(entry)).join(',');
+          const payload = `${first ? '' : ','}${serialized}`;
+          first = false;
+          if (!(await writeChunkWithBackpressure(res, payload, () => aborted))) return;
+        }
+        await yieldToEventLoop();
+      }
+
+      if (!aborted && !res.writableEnded && !res.destroyed) {
+        res.end(']}');
+      }
+    } catch (err) {
+      console.error('[MediaIndex] Erreur export sitemap :', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Erreur export sitemap',
+        });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
     }
-    res.end(']}');
   });
 
   app.post('/api/robots/sitemap/discover', async (_req: Request, res: Response) => {

@@ -285,6 +285,7 @@ export class MovieStorage {
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_films_media_type ON films(media_type);
       CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON films(cle_tri);
+      CREATE INDEX IF NOT EXISTS idx_films_sort_key_id ON films(COALESCE(cle_tri, titre), id);
     `);
 
     // Backfill normalisé des fiches existantes sans cle_tri / slug, avec ancien padding 3 chiffres, ou titres pollués SEO
@@ -1870,16 +1871,31 @@ export class MovieStorage {
     const { filmWhereSql, filmParams, lectWhereSql, lectParams, langue, statut } =
       this.buildCatalogFilterSql(options);
 
-    let offset = 0;
+    let lastSortKey: string | null = null;
+    let lastId = 0;
+
     while (true) {
-      const films = this.db
-        .prepare(
-          `SELECT f.* FROM films f
-           WHERE ${filmWhereSql}
-           ORDER BY COALESCE(f.cle_tri, f.titre) ASC, f.id ASC
-           LIMIT ? OFFSET ?`,
-        )
-        .all(...filmParams, safeChunk, offset) as unknown as FilmRecord[];
+      const hasCursor = lastSortKey !== null;
+      const films = (
+        hasCursor
+          ? this.db
+              .prepare(
+                `SELECT f.* FROM films f
+                 WHERE ${filmWhereSql}
+                   AND (COALESCE(f.cle_tri, f.titre), f.id) > (?, ?)
+                 ORDER BY COALESCE(f.cle_tri, f.titre) ASC, f.id ASC
+                 LIMIT ?`,
+              )
+              .all(...filmParams, lastSortKey, lastId, safeChunk)
+          : this.db
+              .prepare(
+                `SELECT f.* FROM films f
+                 WHERE ${filmWhereSql}
+                 ORDER BY COALESCE(f.cle_tri, f.titre) ASC, f.id ASC
+                 LIMIT ?`,
+              )
+              .all(...filmParams, safeChunk)
+      ) as unknown as FilmRecord[];
 
       if (films.length === 0) break;
 
@@ -1962,7 +1978,9 @@ export class MovieStorage {
       }
 
       if (films.length < safeChunk) break;
-      offset += safeChunk;
+      const tailFilm = films[films.length - 1];
+      lastSortKey = tailFilm.cle_tri ?? tailFilm.titre;
+      lastId = tailFilm.id;
     }
   }
 

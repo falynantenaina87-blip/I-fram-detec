@@ -162,6 +162,7 @@ export function CatalogExplorer({
 
           <a
             href={exportUrl('csv')}
+            download="catalogue_lecteurs.csv"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -169,6 +170,7 @@ export function CatalogExplorer({
           </a>
           <a
             href={exportUrl('json')}
+            download="catalogue_lecteurs.json"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />

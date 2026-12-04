@@ -243,6 +243,22 @@ export class RobotOrchestrator {
     };
   }
 
+  getDiscoveredSitemapExportMeta(): {
+    subSitemapsCount: number;
+    lastDiscoveredAt: string | null;
+    totalEntries: number;
+  } {
+    return {
+      subSitemapsCount: this.subSitemapsCount,
+      lastDiscoveredAt: this.lastDiscoveredAt,
+      totalEntries: this.discoveredEntries.length,
+    };
+  }
+
+  getDiscoveredSitemapSlice(offset: number, limit: number): SitemapEntry[] {
+    return this.discoveredEntries.slice(offset, offset + limit);
+  }
+
   async importSitemapEntries(input: {
     entries: SitemapEntry[];
     subSitemapsCount?: number;

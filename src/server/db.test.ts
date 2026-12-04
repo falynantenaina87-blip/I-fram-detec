@@ -60,10 +60,27 @@ test('queryCatalogPaginated and queryLinksPaginated return exact pages and filte
   });
 });
 
-test('iterateJoinedRowChunks yields all rows identically to queryJoinedRows', () => {
+test('iterateJoinedRowChunks yields all rows identically to queryJoinedRows across multiple keyset chunks', () => {
   return withTempStorage((storage) => {
+    for (let i = 0; i < 120; i += 1) {
+      const filmId = storage.upsertFilm(
+        `Film Keyset ${i % 15} (2025)`,
+        String(9000 + i),
+        `https://source.example.test/film/keyset-${i}/`,
+        null,
+      );
+      storage.saveLecteurs(filmId, [
+        {
+          nom_serveur: 'Serveur 1 · Vidzy',
+          langue: i % 2 === 0 ? 'VF' : 'VOSTFR',
+          url_iframe: `https://cdn.example.test/keyset-${i}`,
+          statut: 'actif',
+        },
+      ]);
+    }
+
     const streamed: Array<Record<string, unknown>> = [];
-    for (const chunk of storage.iterateJoinedRowChunks({}, 2)) {
+    for (const chunk of storage.iterateJoinedRowChunks({}, 50)) {
       streamed.push(...chunk);
     }
     const all = storage.queryJoinedRows({});
