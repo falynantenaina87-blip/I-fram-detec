@@ -15,10 +15,13 @@ import {
   classifyAndNormalizeMedia,
   diagnosePreflightFailure,
   evaluateDeadLinkResponse,
+  extractCandidateStreamUrlsFromHtml,
   extractIframeFromPayload,
   extractMadaraChapterSources,
+  extractQualityFromEmbedHtml,
   extractResolveParamsFromUrl,
   extractScriptIframeCandidates,
+  inferQualityFromLabels,
   isContainerIframeUrl,
   isIgnoredIframeUrl,
   normalizeBaseUrl,
@@ -26,14 +29,17 @@ import {
   normalizePlayerInfo,
   normalizeWorkerConcurrency,
   parseCookiesForOrigin,
+  parseMaxQualityFromHlsManifest,
   parseMovieSitemap,
   parseSitemapIndex,
   parseUtcTimestampMs,
+  pickBestQuality,
   sanitizeServerCookie,
   sortLecteursDeterministically,
   validatePublicHttpUrl,
   type MediaType,
   type SitemapEntry,
+  type VideoQuality,
 } from './parser.ts';
 
 export const REANALYZE_DEPLOY_EPOCH_ISO = '2026-12-04T14:51:00.000Z';
@@ -81,6 +87,7 @@ export interface AutopilotStatusSnapshot {
   runningCycle: boolean;
   intervalMinutes: number;
   runHealthCheck: boolean;
+  runQualityCheck: boolean;
   engineMode: 'playwright' | 'http';
   concurrency: number;
   delayMinSec: number;
@@ -91,7 +98,7 @@ export interface AutopilotStatusSnapshot {
 }
 
 export interface RobotStatusSnapshot {
-  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check';
+  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check' | 'quality_check';
   status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
   hydrating: boolean;
   current: number;
@@ -494,6 +501,7 @@ export class RobotOrchestrator {
         runningCycle: this.autopilotRunning,
         intervalMinutes: autoCfg.interval_minutes,
         runHealthCheck: autoCfg.run_health_check,
+        runQualityCheck: autoCfg.run_quality_check,
         engineMode: autoCfg.engine_mode,
         concurrency: autoCfg.concurrency,
         delayMinSec: autoCfg.delay_min_sec,
@@ -583,6 +591,124 @@ export class RobotOrchestrator {
       return {
         statut: 'actif',
         detail: `Vérif différée (${err instanceof Error ? err.name : 'Timeout'})`,
+      };
+    }
+  }
+
+  private async probeLecteurQuality(
+    iframeUrl: string,
+    referer: string,
+    hints?: { nomServeur?: string; fournisseur?: string; rawLabel?: string },
+  ): Promise<{ statut: 'actif' | 'mort'; qualite: VideoQuality; detail: string }> {
+    const labelQuality = inferQualityFromLabels({
+      nomServeur: hints?.nomServeur,
+      fournisseur: hints?.fournisseur,
+      urlIframe: iframeUrl,
+      rawLabel: hints?.rawLabel,
+    });
+
+    if (
+      labelQuality === '4K' ||
+      labelQuality === '1080p' ||
+      labelQuality === '720p' ||
+      labelQuality === '480p' ||
+      labelQuality === '360p' ||
+      labelQuality === 'CAM'
+    ) {
+      return { statut: 'actif', qualite: labelQuality, detail: 'Label serveur' };
+    }
+
+    try {
+      const safeUrl = validatePublicHttpUrl(iframeUrl);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      let body = '';
+      let finalEmbedUrl = safeUrl;
+      try {
+        const resp = await fetch(safeUrl, {
+          method: 'GET',
+          headers: {
+            'User-Agent': randomUserAgent(),
+            Referer: referer,
+            'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8',
+          },
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        finalEmbedUrl = resp.url || safeUrl;
+        if (resp.status === 404 || resp.status === 410) {
+          await resp.body?.cancel().catch(() => undefined);
+          return { statut: 'mort', qualite: labelQuality, detail: `HTTP ${resp.status}` };
+        }
+        if (resp.status === 403 || resp.status === 429 || resp.status >= 500) {
+          await resp.body?.cancel().catch(() => undefined);
+          return {
+            statut: 'actif',
+            qualite: labelQuality,
+            detail: `Sonde différée (HTTP ${resp.status})`,
+          };
+        }
+        body = await this.readBodyPrefix(resp, 120_000);
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const deadEval = evaluateDeadLinkResponse(200, body);
+      if (deadEval.statut === 'mort') {
+        return { statut: 'mort', qualite: labelQuality, detail: deadEval.detail };
+      }
+
+      const htmlQuality = extractQualityFromEmbedHtml(body);
+      let hlsQuality: VideoQuality = 'Inconnue';
+
+      const streamCandidates = extractCandidateStreamUrlsFromHtml(body, finalEmbedUrl)
+        .filter((u) => /\.m3u8(?:$|\?)/i.test(u))
+        .slice(0, 2);
+
+      for (const m3u8Url of streamCandidates) {
+        try {
+          const mController = new AbortController();
+          const mTimer = setTimeout(() => mController.abort(), 4500);
+          try {
+            const mResp = await fetch(m3u8Url, {
+              method: 'GET',
+              headers: {
+                'User-Agent': randomUserAgent(),
+                Referer: finalEmbedUrl,
+                'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8',
+              },
+              redirect: 'follow',
+              signal: mController.signal,
+            });
+            if (mResp.ok) {
+              const m3u8Text = await this.readBodyPrefix(mResp, 180_000);
+              const parsedHls = parseMaxQualityFromHlsManifest(m3u8Text);
+              hlsQuality = pickBestQuality([hlsQuality, parsedHls]);
+              if (hlsQuality === '4K' || hlsQuality === '1080p') {
+                break;
+              }
+            } else {
+              await mResp.body?.cancel().catch(() => undefined);
+            }
+          } finally {
+            clearTimeout(mTimer);
+          }
+        } catch {
+          // Ignore unreachable manifest
+        }
+      }
+
+      const best = pickBestQuality([labelQuality, hlsQuality, htmlQuality]);
+      return {
+        statut: 'actif',
+        qualite: best,
+        detail: hlsQuality !== 'Inconnue' ? 'HLS manifest' : htmlQuality !== 'Inconnue' ? 'Embed HTML' : 'Inconnue',
+      };
+    } catch (err) {
+      return {
+        statut: 'actif',
+        qualite: labelQuality,
+        detail: `Sonde différée (${err instanceof Error ? err.name : 'Timeout'})`,
       };
     }
   }
@@ -1061,6 +1187,12 @@ export class RobotOrchestrator {
             nom_serveur: playerInfo.nom_serveur,
             fournisseur: playerInfo.fournisseur,
             langue: playerInfo.langue,
+            qualite: inferQualityFromLabels({
+              nomServeur: playerInfo.nom_serveur,
+              fournisseur: playerInfo.fournisseur,
+              urlIframe: srcItem.iframeUrl,
+              rawLabel: srcItem.itemLabel,
+            }),
             url_iframe: srcItem.iframeUrl,
             statut: 'actif',
             detail: 'Madara thisChapterSources',
@@ -1093,6 +1225,12 @@ export class RobotOrchestrator {
             nom_serveur: playerInfo.nom_serveur,
             fournisseur: playerInfo.fournisseur,
             langue: playerInfo.langue,
+            qualite: inferQualityFromLabels({
+              nomServeur: playerInfo.nom_serveur,
+              fournisseur: playerInfo.fournisseur,
+              urlIframe: src,
+              rawLabel: selectedHostLabel,
+            }),
             url_iframe: src,
             statut: 'actif',
             detail: sourceDetail,
@@ -1166,6 +1304,12 @@ export class RobotOrchestrator {
               nom_serveur: playerInfo.nom_serveur,
               fournisseur: playerInfo.fournisseur,
               langue: playerInfo.langue,
+              qualite: inferQualityFromLabels({
+                nomServeur: playerInfo.nom_serveur,
+                fournisseur: playerInfo.fournisseur,
+                urlIframe: normalizedEmbed,
+                rawLabel: label,
+              }),
               url_iframe: normalizedEmbed,
               statut: 'actif',
               detail: 'Attribut data lecteur',
@@ -1206,6 +1350,12 @@ export class RobotOrchestrator {
                     nom_serveur: playerInfo.nom_serveur,
                     fournisseur: playerInfo.fournisseur,
                     langue: playerInfo.langue,
+                    qualite: inferQualityFromLabels({
+                      nomServeur: playerInfo.nom_serveur,
+                      fournisseur: playerInfo.fournisseur,
+                      urlIframe: srcItem.iframeUrl,
+                      rawLabel: srcItem.itemLabel || hostLabel,
+                    }),
                     url_iframe: srcItem.iframeUrl,
                     statut: 'actif',
                     detail: 'Conteneur déballé HTTP',
@@ -1240,6 +1390,12 @@ export class RobotOrchestrator {
                     nom_serveur: playerInfo.nom_serveur,
                     fournisseur: playerInfo.fournisseur,
                     langue: playerInfo.langue,
+                    qualite: inferQualityFromLabels({
+                      nomServeur: playerInfo.nom_serveur,
+                      fournisseur: playerInfo.fournisseur,
+                      urlIframe: innerSrc,
+                      rawLabel: hostLabel,
+                    }),
                     url_iframe: innerSrc,
                     statut: 'actif',
                     detail: 'Conteneur déballé HTTP',
@@ -1314,6 +1470,12 @@ export class RobotOrchestrator {
                 nom_serveur: playerInfo.nom_serveur,
                 fournisseur: playerInfo.fournisseur,
                 langue: playerInfo.langue,
+                qualite: inferQualityFromLabels({
+                  nomServeur: playerInfo.nom_serveur,
+                  fournisseur: playerInfo.fournisseur,
+                  urlIframe: finalUrl,
+                  rawLabel: rawItem,
+                }),
                 url_iframe: finalUrl,
                 statut: 'actif',
                 detail: 'API resolve/play',
@@ -1364,6 +1526,12 @@ export class RobotOrchestrator {
                     nom_serveur: playerInfo.nom_serveur,
                     fournisseur: playerInfo.fournisseur,
                     langue: playerInfo.langue,
+                    qualite: inferQualityFromLabels({
+                      nomServeur: playerInfo.nom_serveur,
+                      fournisseur: playerInfo.fournisseur,
+                      urlIframe: srcItem.iframeUrl,
+                      rawLabel: srcItem.itemLabel || label,
+                    }),
                     url_iframe: srcItem.iframeUrl,
                     statut: 'actif',
                     detail: 'Madara host redirect',
@@ -1397,6 +1565,12 @@ export class RobotOrchestrator {
                     nom_serveur: playerInfo.nom_serveur,
                     fournisseur: playerInfo.fournisseur,
                     langue: playerInfo.langue,
+                    qualite: inferQualityFromLabels({
+                      nomServeur: playerInfo.nom_serveur,
+                      fournisseur: playerInfo.fournisseur,
+                      urlIframe: src,
+                      rawLabel: label,
+                    }),
                     url_iframe: src,
                     statut: 'actif',
                     detail: 'Madara host redirect',
@@ -1424,6 +1598,11 @@ export class RobotOrchestrator {
           nom_serveur: playerInfo.nom_serveur,
           fournisseur: playerInfo.fournisseur,
           langue: playerInfo.langue,
+          qualite: inferQualityFromLabels({
+            nomServeur: playerInfo.nom_serveur,
+            fournisseur: playerInfo.fournisseur,
+            urlIframe: src,
+          }),
           url_iframe: src,
           statut: 'actif',
           detail: 'Script HTML iframe',
@@ -1700,6 +1879,12 @@ export class RobotOrchestrator {
           nom_serveur: playerInfo.nom_serveur,
           fournisseur: playerInfo.fournisseur,
           langue: playerInfo.langue,
+          qualite: inferQualityFromLabels({
+            nomServeur: playerInfo.nom_serveur,
+            fournisseur: playerInfo.fournisseur,
+            urlIframe: capturedUrl,
+            rawLabel: rawItemLabel,
+          }),
           url_iframe: capturedUrl,
           statut,
           detail,
@@ -2146,6 +2331,21 @@ export class RobotOrchestrator {
     };
 
     if (extracted.lecteurs.length > 0) {
+      await Promise.all(
+        extracted.lecteurs.map(async (l) => {
+          if (l.statut !== 'actif') return;
+          const probe = await this.probeLecteurQuality(l.url_iframe, safeUrl, {
+            nomServeur: l.nom_serveur,
+            fournisseur: l.fournisseur,
+          });
+          l.qualite = pickBestQuality([l.qualite, probe.qualite]);
+          if (probe.statut === 'mort') {
+            l.statut = 'mort';
+            l.detail = probe.detail;
+          }
+        }),
+      );
+
       const filmId = this.db.upsertFilm(extracted.titre, extracted.tmdbId, safeUrl, null, filmMeta);
       this.db.saveLecteurs(filmId, extracted.lecteurs);
       syncRes = await this.db.syncFilmToSupabase(
@@ -2820,6 +3020,214 @@ export class RobotOrchestrator {
   }
 
   // -------------------------------------------------------------------------
+  // ROBOT 4 : DÉTECTEUR DE QUALITÉ VIDÉO (HTTP/HLS LÉGER SANS RE-CRAWL)
+  // -------------------------------------------------------------------------
+  startQualityCheck(onlyUnknown = true): void {
+    if (this.hydrating) {
+      throw new Error(
+        'Restauration initiale depuis Supabase en cours : patientez quelques secondes.',
+      );
+    }
+    if (this.status === 'running' || this.status === 'paused') {
+      throw new Error('Un robot est déjà actif.');
+    }
+
+    const totalTargets = this.db.countLecteursForQuality(onlyUnknown);
+    if (totalTargets === 0) {
+      throw new Error(
+        onlyUnknown
+          ? 'Tous les lecteurs actifs ont déjà une qualité identifiée.'
+          : 'Aucun lecteur actif enregistré à analyser.',
+      );
+    }
+
+    this.activeRobot = 'quality_check';
+    this.status = 'running';
+    this.pauseRequested = false;
+    this.stopRequested = false;
+    this.current = 0;
+    this.total = totalTargets;
+    this.skipped = 0;
+    this.errors = 0;
+    this.playersSaved = 0;
+    this.deadDetected = 0;
+    this.workersActive = 14;
+    this.currentUrl = '';
+
+    void this.runQualityCheckLoop(onlyUnknown, totalTargets);
+  }
+
+  private async runQualityCheckLoop(onlyUnknown: boolean, totalTargets: number): Promise<void> {
+    const QUALITY_BATCH = 14;
+    const DB_PAGE_SIZE = 500;
+    this.workersActive = Math.min(QUALITY_BATCH, totalTargets);
+    this.progressTracker.start(totalTargets, 'lecteurs');
+    this.addLog(
+      `Robot Détecteur de Qualité démarré sur ${totalTargets} lecteur(s) actif(s) (parallèle x${this.workersActive}).`,
+    );
+
+    let syncChain: Promise<void> = Promise.resolve();
+    let warnedMissingColumn = false;
+
+    try {
+      let lastId = 0;
+      let processedCount = 0;
+
+      while (!this.stopRequested) {
+        const pageRows = this.db.getLecteursBatchForQuality(onlyUnknown, lastId, DB_PAGE_SIZE);
+        if (pageRows.length === 0) {
+          break;
+        }
+        lastId = pageRows[pageRows.length - 1].id;
+
+        for (let i = 0; i < pageRows.length; i += QUALITY_BATCH) {
+          while (this.pauseRequested && !this.stopRequested) {
+            this.status = 'paused';
+            await sleep(400);
+          }
+          if (this.stopRequested) {
+            this.status = 'stopped';
+            this.addLog('Arrêt du Robot Détecteur de Qualité.');
+            break;
+          }
+          this.status = 'running';
+
+          const chunk = pageRows.slice(i, i + QUALITY_BATCH);
+          this.currentUrl = chunk[0]?.url_iframe || '';
+          const qualityUpdates: Array<{
+            urlIframe: string;
+            qualite: VideoQuality;
+            statut?: 'actif' | 'mort';
+          }> = [];
+          const deadUpdates: Array<{
+            urlSource: string;
+            urlIframe: string;
+            statut: 'actif' | 'mort';
+            previousStatut: 'actif' | 'mort';
+          }> = [];
+
+          await Promise.all(
+            chunk.map(async (target) => {
+              const probe = await this.probeLecteurQuality(target.url_iframe, target.url_source, {
+                nomServeur: target.nom_serveur,
+                fournisseur: target.fournisseur,
+              });
+              const resolvedQuality = pickBestQuality([target.qualite, probe.qualite]);
+
+              processedCount += 1;
+              this.current = processedCount;
+              this.progressTracker.update(processedCount, totalTargets);
+
+              if (probe.statut === 'mort') {
+                this.db.updateLecteurStatusAndQuality(target.id, 'mort', resolvedQuality);
+                deadUpdates.push({
+                  urlSource: target.url_source,
+                  urlIframe: target.url_iframe,
+                  statut: 'mort',
+                  previousStatut: target.statut,
+                });
+                if (resolvedQuality !== 'Inconnue') {
+                  qualityUpdates.push({
+                    urlIframe: target.url_iframe,
+                    qualite: resolvedQuality,
+                    statut: 'mort',
+                  });
+                }
+                this.deadDetected += 1;
+              } else if (resolvedQuality !== 'Inconnue') {
+                this.db.updateLecteurQuality(target.id, resolvedQuality);
+                qualityUpdates.push({
+                  urlIframe: target.url_iframe,
+                  qualite: resolvedQuality,
+                  statut: 'actif',
+                });
+                this.playersSaved += 1;
+                if (this.playersSaved <= 8 || this.playersSaved % 50 === 0) {
+                  this.addLog(
+                    `[${processedCount}/${this.total}] ${target.nom_serveur} -> ${resolvedQuality} (${probe.detail})`,
+                  );
+                }
+              } else {
+                this.skipped += 1;
+              }
+            }),
+          );
+
+          if ((qualityUpdates.length > 0 || deadUpdates.length > 0) && this.db.isSupabaseConfigured()) {
+            await syncChain;
+            syncChain = (async () => {
+              if (qualityUpdates.length > 0) {
+                const qRes = await this.db.syncLecteurQualitiesBatchToSupabase(qualityUpdates);
+                if (qRes.columnMissing && !warnedMissingColumn) {
+                  warnedMissingColumn = true;
+                  this.addLog(
+                    '⚠ Colonne Supabase `lecteurs.qualite` absente : qualités sauvées en local SQLite. Exécutez `ALTER TABLE public.lecteurs ADD COLUMN IF NOT EXISTS qualite TEXT NOT NULL DEFAULT \'Inconnue\';` dans Supabase.',
+                  );
+                }
+              }
+              if (deadUpdates.length > 0) {
+                await this.db.syncLecteurStatusesBatchToSupabase(deadUpdates);
+              }
+            })().catch(() => undefined);
+          }
+
+          await sleep(20);
+        }
+
+        this.db.checkpointWal();
+        if (pageRows.length < DB_PAGE_SIZE) {
+          break;
+        }
+      }
+
+      await syncChain;
+
+      if (!this.stopRequested) {
+        this.status = 'completed';
+        const summaryMsg = `Détection qualité terminée : ${this.playersSaved} qualité(s) identifiée(s), ${this.skipped} inconnue(s), ${this.deadDetected} lien(s) mort(s).`;
+        this.addLog(summaryMsg);
+        await this.notifyUser({
+          level: 'success',
+          stage: 'quality_check',
+          title: 'Détecteur de Qualité terminé',
+          message: summaryMsg,
+          playersFound: this.playersSaved,
+          sendWebhook: false,
+        });
+      }
+    } catch (err) {
+      this.status = 'error';
+      this.addLog(
+        `Erreur Robot Détecteur de Qualité : ${err instanceof Error ? err.message : 'Inconnue'}`,
+      );
+    } finally {
+      await syncChain.catch(() => undefined);
+      this.db.checkpointWal();
+      this.progressTracker.finish();
+      this.activeRobot = 'idle';
+      this.workersActive = 0;
+      this.currentUrl = '';
+    }
+  }
+
+  async purgeDeadLinks(): Promise<{
+    localLecteursDeleted: number;
+    localEmptyFilmsDeleted: number;
+    supabaseLecteursDeleted: number;
+    error?: string;
+  }> {
+    if (this.hydrating || this.status === 'running' || this.status === 'paused' || this.autopilotRunning) {
+      throw new Error('Impossible de purger les liens morts pendant qu’un robot ou une restauration est actif.');
+    }
+    const res = await this.db.purgeDeadLecteurs();
+    this.recomputePendingUpdateCount();
+    this.addLog(
+      `Purge liens morts : ${res.localLecteursDeleted} lecteur(s) supprimé(s) (${res.supabaseLecteursDeleted} sur Supabase), ${res.localEmptyFilmsDeleted} fiche(s) vide(s) retirée(s).`,
+    );
+    return res;
+  }
+
+  // -------------------------------------------------------------------------
   // ROBOT 3 : VÉRIFICATEUR DE LIENS MORTS (PAGINÉ PAR LOTS POUR FAIBLE RAM)
   // -------------------------------------------------------------------------
   startHealthCheck(onlyActive = false): void {
@@ -3225,6 +3633,24 @@ export class RobotOrchestrator {
           this.playersSaved = 0;
           this.deadDetected = 0;
           await this.runHealthCheckLoop(true, activeCount);
+        }
+      }
+
+      // Étape 4 : Détection de qualité vidéo uniquement après Sitemap + Extracteur (+ Contrôle Santé)
+      if (cfg.run_quality_check && !this.stopRequested) {
+        const unknownQualityCount = this.db.countLecteursForQuality(true);
+        if (unknownQualityCount > 0) {
+          this.activeRobot = 'quality_check';
+          this.status = 'running';
+          this.pauseRequested = false;
+          this.stopRequested = false;
+          this.current = 0;
+          this.total = unknownQualityCount;
+          this.skipped = 0;
+          this.errors = 0;
+          this.playersSaved = 0;
+          this.deadDetected = 0;
+          await this.runQualityCheckLoop(true, unknownQualityCount);
         }
       }
     } finally {

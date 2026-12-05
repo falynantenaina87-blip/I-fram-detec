@@ -830,8 +830,196 @@ const LANG_PRIORITY: Record<string, number> = {
   Inconnue: 6,
 };
 
+export type VideoQuality =
+  | '4K'
+  | '1080p'
+  | '720p'
+  | '480p'
+  | '360p'
+  | 'HD'
+  | 'SD'
+  | 'CAM'
+  | 'Inconnue';
+
+const QUALITY_PRIORITY: Record<VideoQuality, number> = {
+  '4K': 0,
+  '1080p': 1,
+  '720p': 2,
+  HD: 3,
+  '480p': 4,
+  SD: 5,
+  '360p': 6,
+  CAM: 7,
+  Inconnue: 8,
+};
+
+export function normalizeQuality(raw: string | null | undefined): VideoQuality {
+  const text = (raw || '').replace(/\s+/g, ' ').trim();
+  if (!text) return 'Inconnue';
+
+  if (/\b(?:2160p|4k|uhd|3840[x×]2160)\b/i.test(text)) return '4K';
+  if (/\b(?:1080p|full[\s-]?hd|fhd\d*|1920[x×]1080)\b/i.test(text)) return '1080p';
+  if (/\b(?:720p|hd[\s-]?ready|1280[x×]720)\b/i.test(text)) return '720p';
+  if (/\b(?:480p|854[x×]480|848[x×]480|720[x×]480|640[x×]480)\b/i.test(text)) return '480p';
+  if (/\b(?:360p|240p|640[x×]360)\b/i.test(text)) return '360p';
+  if (/\b(?:hdcam|camrip|hdts|telesync|cam|ts)\b/i.test(text)) return 'CAM';
+  if (/\b(?:hd|haute[\s-]?qualit[eé]|high[\s-]?quality|hq|web[\s-]?dl|webrip|blu[\s-]?ray)\b/i.test(text)) {
+    return 'HD';
+  }
+  if (/\b(?:sd|dvdrip|tvrip)\b/i.test(text)) return 'SD';
+  return 'Inconnue';
+}
+
+export function pickBestQuality(
+  candidates: Array<VideoQuality | string | null | undefined>,
+): VideoQuality {
+  let best: VideoQuality = 'Inconnue';
+  let bestRank = QUALITY_PRIORITY.Inconnue;
+  for (const item of candidates) {
+    const q = normalizeQuality(item || '');
+    const rank = QUALITY_PRIORITY[q] ?? QUALITY_PRIORITY.Inconnue;
+    if (rank < bestRank) {
+      best = q;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
+export function inferQualityFromLabels(params: {
+  nomServeur?: string | null;
+  fournisseur?: string | null;
+  urlIframe?: string | null;
+  rawLabel?: string | null;
+}): VideoQuality {
+  const labelText = [params.rawLabel || '', params.nomServeur || '', params.fournisseur || '']
+    .join(' ')
+    .trim();
+  const fromLabels = normalizeQuality(labelText);
+
+  let fromUrl: VideoQuality = 'Inconnue';
+  const rawUrl = (params.urlIframe || '').trim();
+  if (rawUrl) {
+    const explicitUrlRes = rawUrl.match(
+      /(?:^|[/?&_=-])(2160p|4k|uhd|1080p|fhd\d*|720p|480p|360p|hdcam|camrip)(?:$|[/?&_=-])/i,
+    );
+    if (explicitUrlRes) {
+      fromUrl = normalizeQuality(explicitUrlRes[1]);
+    } else {
+      const paramQuality = rawUrl.match(/[?&](?:q|quality|res|resolution)=([^&#]+)/i);
+      if (paramQuality) {
+        fromUrl = normalizeQuality(decodeURIComponent(paramQuality[1]));
+      }
+    }
+  }
+
+  return pickBestQuality([fromLabels, fromUrl]);
+}
+
+function qualityFromDimensions(width: number, height: number): VideoQuality {
+  const maxDim = Math.max(width, height);
+  const minDim = Math.min(width, height);
+  if (height >= 2000 || width >= 3500 || maxDim >= 3500) return '4K';
+  if (height >= 1000 || width >= 1800 || minDim >= 1000) return '1080p';
+  if (height >= 700 || width >= 1200 || minDim >= 700) return '720p';
+  if (height >= 460 || width >= 800 || minDim >= 460) return '480p';
+  if (height >= 200 || width >= 300) return '360p';
+  return 'Inconnue';
+}
+
+export function parseMaxQualityFromHlsManifest(m3u8Text: string): VideoQuality {
+  const text = (m3u8Text || '').slice(0, 200_000);
+  if (!text.toUpperCase().includes('#EXTM3U')) return 'Inconnue';
+
+  const candidates: VideoQuality[] = [];
+  const streamInfRegex = /#EXT-X-STREAM-INF:([^\r\n]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = streamInfRegex.exec(text)) !== null) {
+    const attrs = match[1];
+    const resMatch = attrs.match(/RESOLUTION\s*=\s*(\d{3,4})\s*[x×]\s*(\d{3,4})/i);
+    if (resMatch) {
+      candidates.push(qualityFromDimensions(Number(resMatch[1]), Number(resMatch[2])));
+      continue;
+    }
+    const nameMatch = attrs.match(/(?:NAME|VIDEO)\s*=\s*"([^"]+)"/i);
+    if (nameMatch) {
+      candidates.push(normalizeQuality(nameMatch[1]));
+    }
+  }
+
+  if (candidates.length === 0) {
+    const explicitTag = text.match(/\b(2160p|4k|1080p|720p|480p|360p)\b/i);
+    if (explicitTag) {
+      candidates.push(normalizeQuality(explicitTag[1]));
+    }
+  }
+
+  return pickBestQuality(candidates);
+}
+
+export function extractCandidateStreamUrlsFromHtml(html: string, baseUrl: string): string[] {
+  const body = (html || '').replace(/\\\//g, '/').slice(0, 180_000);
+  const urls: string[] = [];
+  const seen = new Set<string>();
+
+  const streamRegex =
+    /(?:['"`(]|=|\s)((?:https?:)?\/\/[^'"`\s<>()\\]+?\.(?:m3u8|mp4)(?:\?[^'"`\s<>()\\]*)?)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = streamRegex.exec(body)) !== null) {
+    const raw = match[1].trim();
+    const withScheme = raw.startsWith('//') ? `https:${raw}` : raw;
+    try {
+      const safe = validatePublicHttpUrl(new URL(withScheme, baseUrl).toString());
+      if (!seen.has(safe)) {
+        seen.add(safe);
+        urls.push(safe);
+        if (urls.length >= 6) break;
+      }
+    } catch {
+      // Ignore invalid/private URLs
+    }
+  }
+
+  return urls;
+}
+
+export function extractQualityFromEmbedHtml(html: string): VideoQuality {
+  const body = (html || '').slice(0, 120_000);
+  const candidates: VideoQuality[] = [];
+
+  const labelRegex =
+    /(?:label|quality|res|resolution|size)\s*[:=]\s*(['"])([^'"\r\n]{1,30})\1/gi;
+  let m: RegExpExecArray | null;
+  while ((m = labelRegex.exec(body)) !== null) {
+    const val = m[2].trim();
+    if (/^\d{3,4}$/.test(val)) {
+      candidates.push(normalizeQuality(`${val}p`));
+    } else {
+      candidates.push(normalizeQuality(val));
+    }
+  }
+
+  const heightRegex = /"(?:height|video_height|max_height)"\s*:\s*(\d{3,4})/gi;
+  while ((m = heightRegex.exec(body)) !== null) {
+    candidates.push(qualityFromDimensions(0, Number(m[1])));
+  }
+
+  const tokenRegex = /\b(2160p|4k|uhd|1080p|full[\s-]?hd|fhd|720p|480p|360p)\b/gi;
+  while ((m = tokenRegex.exec(body)) !== null) {
+    candidates.push(normalizeQuality(m[1]));
+  }
+
+  return pickBestQuality(candidates);
+}
+
 export function sortLecteursDeterministically<
-  T extends { statut: 'actif' | 'mort'; langue: string; nom_serveur: string; url_iframe: string },
+  T extends {
+    statut: 'actif' | 'mort';
+    langue: string;
+    qualite?: string | null;
+    nom_serveur: string;
+    url_iframe: string;
+  },
 >(lecteurs: T[]): T[] {
   return [...lecteurs].sort((a, b) => {
     const statusRankA = a.statut === 'actif' ? 0 : 1;
@@ -841,6 +1029,12 @@ export function sortLecteursDeterministically<
     const langRankA = LANG_PRIORITY[a.langue] ?? 99;
     const langRankB = LANG_PRIORITY[b.langue] ?? 99;
     if (langRankA !== langRankB) return langRankA - langRankB;
+
+    const qualA = normalizeQuality(a.qualite);
+    const qualB = normalizeQuality(b.qualite);
+    const qualRankA = QUALITY_PRIORITY[qualA] ?? QUALITY_PRIORITY.Inconnue;
+    const qualRankB = QUALITY_PRIORITY[qualB] ?? QUALITY_PRIORITY.Inconnue;
+    if (qualRankA !== qualRankB) return qualRankA - qualRankB;
 
     const srvCmp = a.nom_serveur.localeCompare(b.nom_serveur, 'fr', { numeric: true });
     if (srvCmp !== 0) return srvCmp;

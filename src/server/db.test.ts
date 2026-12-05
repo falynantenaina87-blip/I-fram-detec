@@ -508,6 +508,139 @@ test('listEmptyFilmUrls and purgeEmptyFilmsLocal remove 0-lecteur real films whi
   });
 });
 
+test('quality tracking, keyset batching, and purgeDeadLecteurs work locally and with Supabase', async () => {
+  await withTempStorage(async (storage) => {
+    storage.clearAll();
+    const activeFilmId = storage.upsertFilm(
+      'Anime Test — 01 VOSTFR',
+      null,
+      'https://source.example.org/anime/test/01/',
+      null,
+    );
+    storage.saveLecteurs(activeFilmId, [
+      {
+        nom_serveur: 'Serveur 6 · FHD1',
+        fournisseur: 'FHD1',
+        langue: 'VOSTFR',
+        url_iframe: 'https://cdn.example.org/fhd1',
+        statut: 'actif',
+      },
+      {
+        nom_serveur: 'Serveur 2 · MOON',
+        fournisseur: 'MOON',
+        langue: 'VOSTFR',
+        url_iframe: 'https://cdn.example.org/moon',
+        statut: 'actif',
+      },
+      {
+        nom_serveur: 'Serveur 3 · Dead',
+        fournisseur: 'Dead',
+        langue: 'VOSTFR',
+        url_iframe: 'https://cdn.example.org/dead1',
+        statut: 'mort',
+      },
+    ]);
+
+    const deadOnlyFilmId = storage.upsertFilm(
+      'Dead Only Film',
+      null,
+      'https://source.example.org/film/dead-only/',
+      null,
+    );
+    storage.saveLecteurs(deadOnlyFilmId, [
+      {
+        nom_serveur: 'Serveur 1 · Dead',
+        fournisseur: 'Dead',
+        langue: 'VF',
+        url_iframe: 'https://cdn.example.org/dead2',
+        statut: 'mort',
+      },
+    ]);
+
+    const statsBefore = storage.getStats();
+    assert.equal(statsBefore.lecteurs_actifs, 2);
+    assert.equal(statsBefore.lecteurs_morts, 2);
+    assert.equal(statsBefore.lecteurs_qualite_connue, 1);
+    assert.equal(statsBefore.lecteurs_hd_ou_plus, 1);
+    assert.equal(storage.countLecteursForQuality(true), 1);
+
+    const unknownBatch = storage.getLecteursBatchForQuality(true, 0, 10);
+    assert.equal(unknownBatch.length, 1);
+    assert.equal(unknownBatch[0].url_iframe, 'https://cdn.example.org/moon');
+
+    storage.updateLecteurQuality(unknownBatch[0].id, '720p');
+    const statsAfterQuality = storage.getStats();
+    assert.equal(statsAfterQuality.lecteurs_qualite_connue, 2);
+    assert.equal(statsAfterQuality.lecteurs_hd_ou_plus, 2);
+    assert.equal(storage.countLecteursForQuality(true), 0);
+
+    const purgeRes = await storage.purgeDeadLecteurs();
+    assert.equal(purgeRes.localLecteursDeleted, 2);
+    assert.equal(purgeRes.localEmptyFilmsDeleted, 1);
+    const statsAfterPurge = storage.getStats();
+    assert.equal(statsAfterPurge.lecteurs_morts, 0);
+    assert.equal(statsAfterPurge.total_films, 1);
+  });
+});
+
+test('syncLecteurQualitiesBatchToSupabase detects missing column gracefully and patches when ready', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-quality-sync-'));
+  const dbPath = path.join(dir, 'quality-sync.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://mock-supabase.example.test';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+  let simulateMissing = true;
+  const patchUrls: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (simulateMissing && url.includes('select=qualite')) {
+      return new Response('column lecteurs.qualite does not exist', { status: 400 });
+    }
+    if (url.includes('select=qualite')) {
+      return new Response('[]', { status: 200 });
+    }
+    if (init?.method === 'PATCH') {
+      patchUrls.push(url);
+      return new Response('', { status: 204 });
+    }
+    return new Response('[]', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const storage = new MovieStorage(dbPath);
+    const missingRes = await storage.syncLecteurQualitiesBatchToSupabase([
+      { urlIframe: 'https://cdn.example.org/v1', qualite: '1080p', statut: 'actif' },
+    ]);
+    assert.equal(missingRes.columnMissing, true);
+    assert.equal(missingRes.synced, 0);
+
+    simulateMissing = false;
+    const conn = await storage.testSupabaseConnection();
+    assert.equal(conn.qualiteColumnReady, true);
+
+    const okRes = await storage.syncLecteurQualitiesBatchToSupabase([
+      { urlIframe: 'https://cdn.example.org/v1', qualite: '1080p', statut: 'actif' },
+      { urlIframe: 'https://cdn.example.org/v2', qualite: '1080p', statut: 'actif' },
+    ]);
+    assert.equal(okRes.columnMissing, false);
+    assert.equal(okRes.synced, 2);
+    assert.equal(patchUrls.length, 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
 
 test('getUrlLastmodMap excludes 0-lecteur shells and enforces verifiedAfterIso deploy epoch', () => {
   return withTempStorage((storage) => {

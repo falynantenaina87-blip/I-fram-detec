@@ -5,22 +5,28 @@ import {
   detectLanguage,
   diagnosePreflightFailure,
   evaluateDeadLinkResponse,
+  extractCandidateStreamUrlsFromHtml,
   extractIframeFromPayload,
   extractMadaraChapterSources,
+  extractQualityFromEmbedHtml,
   extractResolveParamsFromUrl,
   extractScriptIframeCandidates,
   extractTmdbIdFromUrl,
+  inferQualityFromLabels,
   isContainerIframeUrl,
   isExtractableMediaUrl,
   isIgnoredIframeUrl,
   normalizeBaseUrl,
   normalizeLanguage,
   normalizePlayerInfo,
+  normalizeQuality,
   normalizeWorkerConcurrency,
   parseCookiesForOrigin,
+  parseMaxQualityFromHlsManifest,
   parseMovieSitemap,
   parseSitemapIndex,
   parseUtcTimestampMs,
+  pickBestQuality,
   sanitizeServerCookie,
   sortLecteursDeterministically,
   validatePublicHttpUrl,
@@ -591,4 +597,67 @@ test('extractMadaraChapterSources handles objects without semicolons and extract
     'https://cdn2.example.test/e/custom1',
   ]);
 });
+
+test('normalizeQuality, inferQualityFromLabels, and pickBestQuality resolve labels cleanly without matching random IDs', () => {
+  assert.equal(normalizeQuality('FHD1'), '1080p');
+  assert.equal(normalizeQuality('Full HD 1080p'), '1080p');
+  assert.equal(normalizeQuality('4K UHD 2160p'), '4K');
+  assert.equal(normalizeQuality('HDReady 720p'), '720p');
+  assert.equal(normalizeQuality('HDCam'), 'CAM');
+
+  assert.equal(
+    inferQualityFromLabels({
+      nomServeur: 'Serveur 6 · FHD1',
+      fournisseur: 'FHD1',
+      urlIframe: 'https://cdn.example.test/e/8l4a2fr1080xb',
+    }),
+    '1080p',
+  );
+  assert.equal(
+    inferQualityFromLabels({
+      nomServeur: 'Serveur 2 · MOON',
+      fournisseur: 'MOON',
+      urlIframe: 'https://host.example.test/e/7209981abc',
+    }),
+    'Inconnue',
+  );
+  assert.equal(pickBestQuality(['720p', '1080p', 'Inconnue']), '1080p');
+});
+
+test('parseMaxQualityFromHlsManifest, extractQualityFromEmbedHtml, and extractCandidateStreamUrlsFromHtml detect stream resolution safely', () => {
+  const masterM3u8 = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480
+480p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720
+720p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4800000,RESOLUTION=1920x1080
+1080p/index.m3u8`;
+  assert.equal(parseMaxQualityFromHlsManifest(masterM3u8), '1080p');
+
+  const embedHtml = `
+    <script>
+      player.setup({
+        sources: [{ file: "https:\\/\\/cdn.example.test\\/hls\\/master.m3u8?t=1", label: "720p" }, { file: "http://127.0.0.1/private.m3u8" }]
+      });
+    </script>
+  `;
+  assert.equal(extractQualityFromEmbedHtml(embedHtml), '720p');
+  assert.deepEqual(
+    extractCandidateStreamUrlsFromHtml(embedHtml, 'https://embed.example.test/e/1'),
+    ['https://cdn.example.test/hls/master.m3u8?t=1'],
+  );
+});
+
+test('sortLecteursDeterministically prioritizes higher video quality within same status and language', () => {
+  const sorted = sortLecteursDeterministically([
+    { statut: 'actif', langue: 'VF', qualite: '720p', nom_serveur: 'Serveur 1 · MOON', url_iframe: 'https://m.test/1' },
+    { statut: 'actif', langue: 'VF', qualite: '1080p', nom_serveur: 'Serveur 6 · FHD1', url_iframe: 'https://f.test/1' },
+    { statut: 'actif', langue: 'VF', qualite: 'Inconnue', nom_serveur: 'Serveur 2 · VOE', url_iframe: 'https://v.test/1' },
+  ]);
+  assert.deepEqual(
+    sorted.map((s) => s.qualite),
+    ['1080p', '720p', 'Inconnue'],
+  );
+});
+
 

@@ -302,6 +302,7 @@ export function CatalogExplorer({
                   <th className="py-3 pl-5 pr-3">Média &amp; Code</th>
                   <th className="py-3 px-3">Serveur</th>
                   <th className="py-3 px-3">Langue</th>
+                  <th className="py-3 px-3">Qualité</th>
                   <th className="py-3 px-3">Lien Iframe</th>
                   <th className="py-3 px-3">Statut</th>
                   <th className="py-3 pl-3 pr-5 text-right">Action</th>
@@ -311,6 +312,7 @@ export function CatalogExplorer({
                 {links.map(({ film, lecteur }) => {
                   const key = `flat-${lecteur.id}`;
                   const isCopied = copiedId === key;
+                  const qualLabel = lecteur.qualite || 'Inconnue';
                   return (
                     <tr key={lecteur.id} className="hover:bg-slate-50/70">
                       <td className="py-3 pl-5 pr-3">
@@ -323,6 +325,15 @@ export function CatalogExplorer({
                         {lecteur.nom_serveur}
                       </td>
                       <td className="py-3 px-3 font-mono text-slate-700">{lecteur.langue}</td>
+                      <td className="py-3 px-3 font-mono">
+                        <span
+                          className={
+                            qualLabel !== 'Inconnue' ? 'font-semibold text-blue-700' : 'text-slate-400'
+                          }
+                        >
+                          {qualLabel}
+                        </span>
+                      </td>
                       <td className="max-w-md truncate py-3 px-3 font-mono text-slate-600">
                         <a
                           href={lecteur.url_iframe}
@@ -518,6 +529,7 @@ function FragmentRow({
                     <th className="py-2 pr-4 font-medium">Serveur</th>
                     <th className="py-2 pr-4 font-medium">Fournisseur</th>
                     <th className="py-2 pr-4 font-medium">Langue</th>
+                    <th className="py-2 pr-4 font-medium">Qualité</th>
                     <th className="py-2 pr-4 font-medium">URL Iframe</th>
                     <th className="py-2 pr-4 font-medium">Statut</th>
                     <th className="py-2 pr-4 font-medium">Vérification</th>
@@ -528,11 +540,21 @@ function FragmentRow({
                   {film.lecteurs.map((l) => {
                     const key = `row-${l.id}`;
                     const isCopied = copiedId === key;
+                    const qualLabel = l.qualite || 'Inconnue';
                     return (
                       <tr key={l.id}>
                         <td className="py-2 pr-4 font-medium text-slate-800">{l.nom_serveur}</td>
                         <td className="py-2 pr-4 text-slate-700">{l.fournisseur}</td>
                         <td className="py-2 pr-4 font-mono text-slate-700">{l.langue}</td>
+                        <td className="py-2 pr-4 font-mono">
+                          <span
+                            className={
+                              qualLabel !== 'Inconnue' ? 'font-semibold text-blue-700' : 'text-slate-400'
+                            }
+                          >
+                            {qualLabel}
+                          </span>
+                        </td>
                         <td className="max-w-sm truncate py-2 pr-4 font-mono text-slate-600">
                           <a
                             href={l.url_iframe}

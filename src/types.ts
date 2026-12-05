@@ -19,6 +19,7 @@ export interface SupabaseStatusSnapshot {
   filmsCount: number;
   lecteursCount: number;
   activeLecteursCount: number;
+  qualiteColumnReady?: boolean;
   checkedAt: string | null;
   error?: string;
 }
@@ -31,6 +32,8 @@ export interface CatalogStats {
   total_lecteurs: number;
   lecteurs_actifs: number;
   lecteurs_morts: number;
+  lecteurs_qualite_connue: number;
+  lecteurs_hd_ou_plus: number;
 }
 
 export interface LecteurItem {
@@ -39,6 +42,7 @@ export interface LecteurItem {
   nom_serveur: string;
   fournisseur: string;
   langue: string;
+  qualite?: string;
   url_iframe: string;
   statut: 'actif' | 'mort';
   date_verification: string;
@@ -83,6 +87,7 @@ export interface AutopilotStatusSnapshot {
   runningCycle: boolean;
   intervalMinutes: number;
   runHealthCheck: boolean;
+  runQualityCheck: boolean;
   engineMode: 'playwright' | 'http';
   concurrency: number;
   delayMinSec: number;
@@ -123,7 +128,7 @@ export interface BackgroundSyncSnapshot {
 }
 
 export interface RobotStatusSnapshot {
-  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check';
+  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check' | 'quality_check';
   status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
   hydrating?: boolean;
   current: number;
@@ -161,6 +166,7 @@ export interface SingleMovieTestResult {
     nom_serveur: string;
     fournisseur?: string;
     langue: string;
+    qualite?: string;
     url_iframe: string;
     statut: 'actif' | 'mort';
     detail: string;

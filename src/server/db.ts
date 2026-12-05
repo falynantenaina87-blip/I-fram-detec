@@ -2,12 +2,16 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import {
   classifyAndNormalizeMedia,
+  inferQualityFromLabels,
   normalizeLanguage,
   normalizePlayerInfo,
+  normalizeQuality,
   parseUtcTimestampMs,
+  pickBestQuality,
   sortLecteursDeterministically,
   type MediaType,
   type SitemapEntry,
+  type VideoQuality,
 } from './parser.ts';
 import { ProgressTracker } from '../utils/progress.ts';
 
@@ -44,6 +48,7 @@ export interface LecteurRecord {
   nom_serveur: string;
   fournisseur: string;
   langue: string;
+  qualite: VideoQuality;
   url_iframe: string;
   statut: 'actif' | 'mort';
   date_verification: string;
@@ -61,6 +66,8 @@ export interface CatalogStats {
   total_lecteurs: number;
   lecteurs_actifs: number;
   lecteurs_morts: number;
+  lecteurs_qualite_connue: number;
+  lecteurs_hd_ou_plus: number;
 }
 
 export interface SupabaseConnectionStatus {
@@ -70,6 +77,7 @@ export interface SupabaseConnectionStatus {
   filmsCount: number;
   lecteursCount: number;
   activeLecteursCount: number;
+  qualiteColumnReady?: boolean;
   checkedAt: string;
   error?: string;
 }
@@ -78,6 +86,7 @@ export interface AutopilotConfigRecord {
   enabled: boolean;
   interval_minutes: number;
   run_health_check: boolean;
+  run_quality_check: boolean;
   engine_mode: 'playwright' | 'http';
   concurrency: number;
   delay_min_sec: number;
@@ -103,6 +112,7 @@ export interface PlayerUpsertInput {
   nom_serveur: string;
   fournisseur?: string;
   langue: string;
+  qualite?: VideoQuality;
   url_iframe: string;
   statut: 'actif' | 'mort';
 }
@@ -122,6 +132,7 @@ export class MovieStorage {
   private db: DatabaseSync;
   private supabaseUrl: string | null;
   private supabaseKey: string | null;
+  private supabaseSupportsQualite: boolean | null = null;
   private hydrationTracker = new ProgressTracker('lignes');
   private hydrationActive = false;
   private hydrationPhase: BackgroundSyncSnapshot['phase'] = 'idle';
@@ -180,6 +191,7 @@ export class MovieStorage {
         nom_serveur TEXT NOT NULL,
         fournisseur TEXT NOT NULL DEFAULT 'Iframe',
         langue TEXT NOT NULL DEFAULT 'Inconnue',
+        qualite TEXT NOT NULL DEFAULT 'Inconnue',
         url_iframe TEXT NOT NULL,
         statut TEXT NOT NULL DEFAULT 'actif' CHECK (statut IN ('actif', 'mort')),
         date_verification TEXT NOT NULL,
@@ -192,6 +204,7 @@ export class MovieStorage {
         enabled INTEGER NOT NULL DEFAULT 1,
         interval_minutes INTEGER NOT NULL DEFAULT 360,
         run_health_check INTEGER NOT NULL DEFAULT 1,
+        run_quality_check INTEGER NOT NULL DEFAULT 1,
         engine_mode TEXT NOT NULL DEFAULT 'playwright',
         concurrency INTEGER NOT NULL DEFAULT 3,
         delay_min_sec REAL NOT NULL DEFAULT 2,
@@ -241,8 +254,8 @@ export class MovieStorage {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO autopilot_config (
-          id, enabled, interval_minutes, run_health_check, engine_mode, concurrency, delay_min_sec, delay_max_sec
-        ) VALUES (1, ?, ?, 1, ?, ?, ?, ?)`,
+          id, enabled, interval_minutes, run_health_check, run_quality_check, engine_mode, concurrency, delay_min_sec, delay_max_sec
+        ) VALUES (1, ?, ?, 1, 1, ?, ?, ?, ?)`,
       )
       .run(defaultEnabled, defaultInterval, defaultEngine, defaultConcurrency, defaultDelayMin, defaultDelayMax);
   }
@@ -275,6 +288,9 @@ export class MovieStorage {
     if (!lectCols.includes('fournisseur')) {
       this.db.exec("ALTER TABLE lecteurs ADD COLUMN fournisseur TEXT NOT NULL DEFAULT 'Iframe'");
     }
+    if (!lectCols.includes('qualite')) {
+      this.db.exec("ALTER TABLE lecteurs ADD COLUMN qualite TEXT NOT NULL DEFAULT 'Inconnue'");
+    }
 
     const autoCols = (
       this.db.prepare('PRAGMA table_info(autopilot_config)').all() as Array<{ name: string }>
@@ -282,11 +298,15 @@ export class MovieStorage {
     if (!autoCols.includes('concurrency')) {
       this.db.exec('ALTER TABLE autopilot_config ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 3');
     }
+    if (!autoCols.includes('run_quality_check')) {
+      this.db.exec('ALTER TABLE autopilot_config ADD COLUMN run_quality_check INTEGER NOT NULL DEFAULT 1');
+    }
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_films_media_type ON films(media_type);
       CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON films(cle_tri);
       CREATE INDEX IF NOT EXISTS idx_films_sort_key_id ON films(COALESCE(cle_tri, titre), id);
+      CREATE INDEX IF NOT EXISTS idx_lecteurs_qualite ON lecteurs(qualite);
     `);
 
     // Backfill normalisé des fiches existantes sans cle_tri / slug, avec ancien padding 3 chiffres, ou titres pollués SEO
@@ -555,12 +575,22 @@ export class MovieStorage {
           item.nom_serveur && item.nom_serveur.includes(' · ')
             ? item.nom_serveur.trim()
             : normP.nom_serveur;
+        const qualite = pickBestQuality([
+          item.qualite,
+          inferQualityFromLabels({
+            nomServeur: nom_serveur,
+            fournisseur,
+            urlIframe: cleanUrl,
+            rawLabel: item.nom_serveur,
+          }),
+        ]);
         const statut: 'actif' | 'mort' = item.statut === 'mort' ? 'mort' : 'actif';
 
         return {
           nom_serveur,
           fournisseur,
           langue,
+          qualite,
           url_iframe: cleanUrl,
           statut,
         };
@@ -570,12 +600,16 @@ export class MovieStorage {
     const ordered = sortLecteursDeterministically(normalizedInputs);
 
     const stmt = this.db.prepare(`
-      INSERT INTO lecteurs (film_id, nom_serveur, fournisseur, langue, url_iframe, statut, date_verification)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO lecteurs (film_id, nom_serveur, fournisseur, langue, qualite, url_iframe, statut, date_verification)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(film_id, url_iframe) DO UPDATE SET
         nom_serveur = excluded.nom_serveur,
         fournisseur = excluded.fournisseur,
         langue = excluded.langue,
+        qualite = CASE
+          WHEN excluded.qualite != 'Inconnue' THEN excluded.qualite
+          ELSE lecteurs.qualite
+        END,
         statut = excluded.statut,
         date_verification = excluded.date_verification
     `);
@@ -589,6 +623,7 @@ export class MovieStorage {
           item.nom_serveur,
           item.fournisseur,
           item.langue,
+          item.qualite,
           item.url_iframe,
           item.statut,
           now,
@@ -610,6 +645,32 @@ export class MovieStorage {
       .run(statut, now, lecteurId);
   }
 
+  updateLecteurQuality(lecteurId: number, qualite: VideoQuality): void {
+    const normalized = normalizeQuality(qualite);
+    const now = this.nowIso();
+    this.db
+      .prepare('UPDATE lecteurs SET qualite = ?, date_verification = ? WHERE id = ?')
+      .run(normalized, now, lecteurId);
+  }
+
+  updateLecteurStatusAndQuality(
+    lecteurId: number,
+    statut: 'actif' | 'mort',
+    qualite?: VideoQuality | null,
+  ): void {
+    const now = this.nowIso();
+    const normalized = qualite ? normalizeQuality(qualite) : 'Inconnue';
+    if (normalized !== 'Inconnue') {
+      this.db
+        .prepare('UPDATE lecteurs SET statut = ?, qualite = ?, date_verification = ? WHERE id = ?')
+        .run(statut, normalized, now, lecteurId);
+    } else {
+      this.db
+        .prepare('UPDATE lecteurs SET statut = ?, date_verification = ? WHERE id = ?')
+        .run(statut, now, lecteurId);
+    }
+  }
+
   private supabaseHeaders(prefer?: string): Record<string, string> {
     const key = this.supabaseKey || '';
     const headers: Record<string, string> = {
@@ -628,6 +689,45 @@ export class MovieStorage {
     const range = resp.headers.get('content-range') || '';
     const totalPart = range.split('/')[1];
     return totalPart && /^\d+$/.test(totalPart) ? Number(totalPart) : 0;
+  }
+
+  private isMissingQualiteColumnError(status: number, bodyText: string): boolean {
+    if (status !== 400 && status !== 404) return false;
+    const lower = (bodyText || '').toLowerCase();
+    return (
+      lower.includes('qualite') &&
+      (lower.includes('pgrst204') ||
+        lower.includes('42703') ||
+        lower.includes('does not exist') ||
+        lower.includes('could not find'))
+    );
+  }
+
+  private async detectSupabaseQualiteSupport(): Promise<boolean> {
+    if (this.supabaseSupportsQualite !== null) {
+      return this.supabaseSupportsQualite;
+    }
+    if (!this.supabaseUrl || !this.supabaseKey) {
+      return false;
+    }
+    try {
+      const resp = await fetch(`${this.supabaseUrl}/rest/v1/lecteurs?select=id,qualite&limit=1`, {
+        headers: this.supabaseHeaders(),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (resp.ok) {
+        this.supabaseSupportsQualite = true;
+        return true;
+      }
+      const errText = await resp.text().catch(() => '');
+      if (this.isMissingQualiteColumnError(resp.status, errText)) {
+        this.supabaseSupportsQualite = false;
+        return false;
+      }
+      return true;
+    } catch {
+      return true;
+    }
   }
 
   async testSupabaseConnection(): Promise<SupabaseConnectionStatus> {
@@ -655,7 +755,8 @@ export class MovieStorage {
     }
 
     try {
-      const [filmsResp, lectResp, activeResp] = await Promise.all([
+      this.supabaseSupportsQualite = null;
+      const [filmsResp, lectResp, activeResp, qualiteReady] = await Promise.all([
         fetch(`${this.supabaseUrl}/rest/v1/films?select=id&limit=1`, {
           headers: this.supabaseHeaders('count=exact'),
           signal: AbortSignal.timeout(15000),
@@ -668,6 +769,7 @@ export class MovieStorage {
           headers: this.supabaseHeaders('count=exact'),
           signal: AbortSignal.timeout(15000),
         }),
+        this.detectSupabaseQualiteSupport(),
       ]);
 
       if (!filmsResp.ok) {
@@ -704,6 +806,7 @@ export class MovieStorage {
         filmsCount: this.parseExactCount(filmsResp),
         lecteursCount: this.parseExactCount(lectResp),
         activeLecteursCount: activeResp.ok ? this.parseExactCount(activeResp) : 0,
+        qualiteColumnReady: qualiteReady,
         checkedAt,
       };
     } catch (err) {
@@ -925,27 +1028,48 @@ export class MovieStorage {
       this.checkpointWal();
       this.hydrationPhase = 'lecteurs';
       const lectUpsertStmt = this.db.prepare(`
-        INSERT INTO lecteurs (film_id, nom_serveur, fournisseur, langue, url_iframe, statut, date_verification)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO lecteurs (film_id, nom_serveur, fournisseur, langue, qualite, url_iframe, statut, date_verification)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(film_id, url_iframe) DO UPDATE SET
           nom_serveur = excluded.nom_serveur,
           fournisseur = excluded.fournisseur,
           langue = excluded.langue,
+          qualite = CASE
+            WHEN excluded.qualite != 'Inconnue' THEN excluded.qualite
+            ELSE lecteurs.qualite
+          END,
           statut = excluded.statut,
           date_verification = excluded.date_verification
       `);
 
+      let includeQualiteSelect = await this.detectSupabaseQualiteSupport();
       let lastLecteurRemoteId = 0;
       for (let page = 0; page < maxPages; page += 1) {
         const filterPart = lastLecteurRemoteId > 0 ? `id=gt.${lastLecteurRemoteId}&` : '';
-        const lectFetchUrl = `${this.supabaseUrl}/rest/v1/lecteurs?${filterPart}select=id,film_id,nom_serveur,fournisseur,langue,url_iframe,statut,date_verification&order=id.asc&limit=${pageSize}`;
-        const resp = await fetchSupabasePageWithRetry(lectFetchUrl);
+        const selectCols = includeQualiteSelect
+          ? 'id,film_id,nom_serveur,fournisseur,langue,qualite,url_iframe,statut,date_verification'
+          : 'id,film_id,nom_serveur,fournisseur,langue,url_iframe,statut,date_verification';
+        const lectFetchUrl = `${this.supabaseUrl}/rest/v1/lecteurs?${filterPart}select=${selectCols}&order=id.asc&limit=${pageSize}`;
+        let resp: Response;
+        try {
+          resp = await fetchSupabasePageWithRetry(lectFetchUrl);
+        } catch (err) {
+          if (includeQualiteSelect && err instanceof Error && err.message.includes('HTTP 400')) {
+            includeQualiteSelect = false;
+            this.supabaseSupportsQualite = false;
+            const fallbackUrl = `${this.supabaseUrl}/rest/v1/lecteurs?${filterPart}select=id,film_id,nom_serveur,fournisseur,langue,url_iframe,statut,date_verification&order=id.asc&limit=${pageSize}`;
+            resp = await fetchSupabasePageWithRetry(fallbackUrl);
+          } else {
+            throw err;
+          }
+        }
         const batch = (await resp.json().catch(() => [])) as Array<{
           id?: number;
           film_id: number;
           nom_serveur: string;
           fournisseur?: string | null;
           langue: string | null;
+          qualite?: string | null;
           url_iframe: string;
           statut: 'actif' | 'mort';
           date_verification?: string | null;
@@ -975,12 +1099,22 @@ export class MovieStorage {
               langue = langue && langue !== 'Inconnue' ? normalizeLanguage(langue) : normP.langue;
             }
 
+            const qualite = pickBestQuality([
+              l.qualite,
+              inferQualityFromLabels({
+                nomServeur: nom_serveur,
+                fournisseur: fournisseur || 'Iframe',
+                urlIframe: cleanUrl,
+              }),
+            ]);
+
             const statut: 'actif' | 'mort' = l.statut === 'mort' ? 'mort' : 'actif';
             lectUpsertStmt.run(
               localFilmId,
               nom_serveur,
               fournisseur || 'Iframe',
               langue || 'Inconnue',
+              qualite,
               cleanUrl,
               statut,
               l.date_verification || now,
@@ -1172,27 +1306,42 @@ export class MovieStorage {
             rawServerLabel: l.nom_serveur,
             urlIframe: l.url_iframe,
           });
+          const nomServeur = l.nom_serveur.includes(' · ') ? l.nom_serveur : np.nom_serveur;
+          const fournisseur = l.fournisseur || np.fournisseur;
           return {
-            nom_serveur: l.nom_serveur.includes(' · ') ? l.nom_serveur : np.nom_serveur,
-            fournisseur: l.fournisseur || np.fournisseur,
+            nom_serveur: nomServeur,
+            fournisseur,
             langue: l.langue !== 'Inconnue' ? normalizeLanguage(l.langue) : np.langue,
+            qualite: pickBestQuality([
+              l.qualite,
+              inferQualityFromLabels({
+                nomServeur,
+                fournisseur,
+                urlIframe: l.url_iframe,
+                rawLabel: l.nom_serveur,
+              }),
+            ]),
             url_iframe: l.url_iframe,
             statut: l.statut,
           };
         }),
       );
 
-      const payload = ordered.map((l) => ({
-        film_id: remoteFilmId,
-        nom_serveur: l.nom_serveur,
-        fournisseur: l.fournisseur,
-        langue: l.langue,
-        url_iframe: l.url_iframe,
-        statut: l.statut,
-        date_verification: nowIso,
-      }));
+      const includeQualite = this.supabaseSupportsQualite !== false;
+      const buildPayload = (withQualite: boolean) =>
+        ordered.map((l) => ({
+          film_id: remoteFilmId,
+          nom_serveur: l.nom_serveur,
+          fournisseur: l.fournisseur,
+          langue: l.langue,
+          ...(withQualite ? { qualite: l.qualite } : {}),
+          url_iframe: l.url_iframe,
+          statut: l.statut,
+          date_verification: nowIso,
+        }));
 
-      const lectResp = await fetch(
+      let payload = buildPayload(includeQualite);
+      let lectResp = await fetch(
         `${this.supabaseUrl}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`,
         {
           method: 'POST',
@@ -1200,6 +1349,28 @@ export class MovieStorage {
           body: JSON.stringify(payload),
         },
       );
+
+      if (!lectResp.ok && includeQualite) {
+        const errBody = await lectResp.text().catch(() => '');
+        if (this.isMissingQualiteColumnError(lectResp.status, errBody)) {
+          this.supabaseSupportsQualite = false;
+          payload = buildPayload(false);
+          lectResp = await fetch(
+            `${this.supabaseUrl}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`,
+            {
+              method: 'POST',
+              headers: upsertHeaders,
+              body: JSON.stringify(payload),
+            },
+          );
+        } else {
+          return {
+            synced: false,
+            savedLecteurs: 0,
+            error: `Supabase lecteurs HTTP ${lectResp.status} ${errBody.slice(0, 140)}`.trim(),
+          };
+        }
+      }
 
       if (!lectResp.ok) {
         const errBody = await lectResp.text().catch(() => '');
@@ -1482,11 +1653,13 @@ export class MovieStorage {
         nom_serveur: string;
         fournisseur: string;
         langue: string;
+        qualite?: VideoQuality;
         url_iframe: string;
         statut: 'actif' | 'mort';
         date_verification: string;
       }> = [];
       const seenPair = new Set<string>();
+      const includeQualite = this.supabaseSupportsQualite !== false;
 
       for (const item of items) {
         const remoteFilmId = remoteIdByUrl.get(item.urlSource);
@@ -1498,10 +1671,21 @@ export class MovieStorage {
               rawServerLabel: l.nom_serveur,
               urlIframe: l.url_iframe,
             });
+            const nomServeur = l.nom_serveur.includes(' · ') ? l.nom_serveur : np.nom_serveur;
+            const fournisseur = l.fournisseur || np.fournisseur;
             return {
-              nom_serveur: l.nom_serveur.includes(' · ') ? l.nom_serveur : np.nom_serveur,
-              fournisseur: l.fournisseur || np.fournisseur,
+              nom_serveur: nomServeur,
+              fournisseur,
               langue: l.langue !== 'Inconnue' ? normalizeLanguage(l.langue) : np.langue,
+              qualite: pickBestQuality([
+                l.qualite,
+                inferQualityFromLabels({
+                  nomServeur,
+                  fournisseur,
+                  urlIframe: l.url_iframe,
+                  rawLabel: l.nom_serveur,
+                }),
+              ]),
               url_iframe: l.url_iframe,
               statut: l.statut,
             };
@@ -1517,6 +1701,7 @@ export class MovieStorage {
             nom_serveur: l.nom_serveur,
             fournisseur: l.fournisseur,
             langue: l.langue,
+            ...(includeQualite ? { qualite: l.qualite } : {}),
             url_iframe: l.url_iframe,
             statut: l.statut,
             date_verification: nowIso,
@@ -1528,12 +1713,27 @@ export class MovieStorage {
       const errors: string[] = [];
       const lectChunkSize = 500;
       for (let i = 0; i < lectPayload.length; i += lectChunkSize) {
-        const slice = lectPayload.slice(i, i + lectChunkSize);
-        const lectResp = await postWithRetry(
+        let slice = lectPayload.slice(i, i + lectChunkSize);
+        let lectResp = await postWithRetry(
           `${this.supabaseUrl}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`,
           upsertMinimalHeaders,
           JSON.stringify(slice),
         );
+        if (!lectResp.ok && includeQualite) {
+          const errBody = await lectResp.text().catch(() => '');
+          if (this.isMissingQualiteColumnError(lectResp.status, errBody)) {
+            this.supabaseSupportsQualite = false;
+            slice = slice.map(({ qualite: _ignored, ...rest }) => rest);
+            lectResp = await postWithRetry(
+              `${this.supabaseUrl}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`,
+              upsertMinimalHeaders,
+              JSON.stringify(slice),
+            );
+          } else {
+            errors.push(`Supabase lecteurs batch HTTP ${lectResp.status} ${errBody.slice(0, 140)}`.trim());
+            continue;
+          }
+        }
         if (!lectResp.ok) {
           const errBody = await lectResp.text().catch(() => '');
           errors.push(`Supabase lecteurs batch HTTP ${lectResp.status} ${errBody.slice(0, 140)}`.trim());
@@ -1603,7 +1803,7 @@ export class MovieStorage {
         const filmIds = batch.map((f) => f.id);
         const batchLecteurs = this.db
           .prepare(
-            `SELECT film_id, nom_serveur, fournisseur, langue, url_iframe, statut
+            `SELECT film_id, nom_serveur, fournisseur, langue, qualite, url_iframe, statut
              FROM lecteurs WHERE film_id IN (${placeholders}) ORDER BY id ASC`,
           )
           .all(...filmIds) as unknown as Array<{
@@ -1611,6 +1811,7 @@ export class MovieStorage {
           nom_serveur: string;
           fournisseur: string;
           langue: string;
+          qualite: VideoQuality;
           url_iframe: string;
           statut: 'actif' | 'mort';
         }>;
@@ -1663,6 +1864,143 @@ export class MovieStorage {
     }
   }
 
+  async syncLecteurQualitiesBatchToSupabase(
+    updates: Array<{
+      urlIframe: string;
+      qualite: VideoQuality;
+      statut?: 'actif' | 'mort';
+    }>,
+  ): Promise<{ synced: number; columnMissing: boolean }> {
+    if (!this.supabaseUrl || !this.supabaseKey || updates.length === 0) {
+      return { synced: 0, columnMissing: false };
+    }
+    const qualiteReady = await this.detectSupabaseQualiteSupport();
+    if (!qualiteReady) {
+      return { synced: 0, columnMissing: true };
+    }
+
+    const nowIso = new Date().toISOString();
+    const byQualityAndStatus = new Map<string, string[]>();
+    for (const u of updates) {
+      if (!u.urlIframe || u.qualite === 'Inconnue') continue;
+      const statusPart = u.statut || 'any';
+      const key = `${u.qualite}|${statusPart}`;
+      const list = byQualityAndStatus.get(key);
+      if (list) list.push(u.urlIframe);
+      else byQualityAndStatus.set(key, [u.urlIframe]);
+    }
+
+    let synced = 0;
+    for (const [key, urls] of byQualityAndStatus.entries()) {
+      const [qualite, statusPart] = key.split('|');
+      const uniqueUrls = Array.from(new Set(urls));
+      for (let i = 0; i < uniqueUrls.length; i += 12) {
+        const slice = uniqueUrls.slice(i, i + 12);
+        const inList = slice.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
+        const patchBody: Record<string, string> = {
+          qualite,
+          date_verification: nowIso,
+        };
+        if (statusPart === 'actif' || statusPart === 'mort') {
+          patchBody.statut = statusPart;
+        }
+        try {
+          const resp = await fetch(
+            `${this.supabaseUrl}/rest/v1/lecteurs?url_iframe=in.(${encodeURIComponent(inList)})`,
+            {
+              method: 'PATCH',
+              headers: this.supabaseHeaders(),
+              body: JSON.stringify(patchBody),
+              signal: AbortSignal.timeout(15000),
+            },
+          );
+          if (!resp.ok) {
+            const errText = await resp.text().catch(() => '');
+            if (this.isMissingQualiteColumnError(resp.status, errText)) {
+              this.supabaseSupportsQualite = false;
+              return { synced, columnMissing: true };
+            }
+          } else {
+            synced += slice.length;
+          }
+        } catch {
+          // Non-bloquant
+        }
+      }
+    }
+
+    return { synced, columnMissing: false };
+  }
+
+  async purgeDeadLecteurs(): Promise<{
+    localLecteursDeleted: number;
+    localEmptyFilmsDeleted: number;
+    supabaseLecteursDeleted: number;
+    error?: string;
+  }> {
+    const localDelRes = this.db
+      .prepare("DELETE FROM lecteurs WHERE statut = 'mort' AND url_iframe NOT LIKE '%.example.test%'")
+      .run();
+    const localLecteursDeleted = Number(localDelRes.changes || 0);
+    const emptyFilmUrls = this.listEmptyFilmUrls(true);
+    const localEmptyFilmsDeleted = this.purgeEmptyFilmsLocal(true);
+
+    let supabaseLecteursDeleted = 0;
+    let error: string | undefined;
+
+    if (this.supabaseUrl && this.supabaseKey) {
+      try {
+        for (let iter = 0; iter < 1500; iter += 1) {
+          const fetchResp = await fetch(
+            `${this.supabaseUrl}/rest/v1/lecteurs?select=id&statut=eq.mort&limit=500`,
+            { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
+          );
+          if (!fetchResp.ok) {
+            const errBody = await fetchResp.text().catch(() => '');
+            error = `Supabase lecture liens morts HTTP ${fetchResp.status} ${errBody.slice(0, 120)}`.trim();
+            break;
+          }
+          const rows = (await fetchResp.json().catch(() => [])) as Array<{ id: number }>;
+          if (!Array.isArray(rows) || rows.length === 0) {
+            break;
+          }
+          const idList = rows.map((r) => r.id).filter((id) => Number.isFinite(id));
+          if (idList.length === 0) break;
+
+          const delResp = await fetch(
+            `${this.supabaseUrl}/rest/v1/lecteurs?id=in.(${idList.join(',')})`,
+            {
+              method: 'DELETE',
+              headers: this.supabaseHeaders('return=minimal'),
+              signal: AbortSignal.timeout(20000),
+            },
+          );
+          if (!delResp.ok) {
+            const errBody = await delResp.text().catch(() => '');
+            error = `Supabase suppression liens morts HTTP ${delResp.status} ${errBody.slice(0, 120)}`.trim();
+            break;
+          }
+          supabaseLecteursDeleted += idList.length;
+          if (rows.length < 500) break;
+        }
+
+        if (emptyFilmUrls.length > 0) {
+          await this.deleteFilmsByUrlSourcesFromSupabase(emptyFilmUrls);
+        }
+      } catch (err) {
+        error = err instanceof Error ? err.message : 'Erreur suppression Supabase';
+      }
+    }
+
+    this.checkpointWal();
+    return {
+      localLecteursDeleted,
+      localEmptyFilmsDeleted,
+      supabaseLecteursDeleted,
+      error,
+    };
+  }
+
   getStats(): CatalogStats {
     const filmsRow = this.db.prepare('SELECT COUNT(*) AS c FROM films').get() as { c: number };
     const cinemaRow = this.db
@@ -1682,6 +2020,12 @@ export class MovieStorage {
     const deadRow = this.db
       .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'mort'")
       .get() as { c: number };
+    const qualKnownRow = this.db
+      .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND COALESCE(qualite, 'Inconnue') != 'Inconnue'")
+      .get() as { c: number };
+    const qualHdRow = this.db
+      .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND qualite IN ('4K', '1080p', '720p', 'HD')")
+      .get() as { c: number };
 
     return {
       total_films: Number(filmsRow.c),
@@ -1691,6 +2035,8 @@ export class MovieStorage {
       total_lecteurs: Number(lectRow.c),
       lecteurs_actifs: Number(actRow.c),
       lecteurs_morts: Number(deadRow.c),
+      lecteurs_qualite_connue: Number(qualKnownRow.c),
+      lecteurs_hd_ou_plus: Number(qualHdRow.c),
     };
   }
 
@@ -1710,6 +2056,36 @@ export class MovieStorage {
         : this.db.prepare('SELECT COUNT(*) AS c FROM lecteurs').get()
     ) as { c: number };
     return Number(row.c);
+  }
+
+  countLecteursForQuality(onlyUnknown = true): number {
+    const cond = onlyUnknown
+      ? "statut = 'actif' AND COALESCE(qualite, 'Inconnue') = 'Inconnue' AND url_iframe NOT LIKE '%.example.test%'"
+      : "statut = 'actif' AND url_iframe NOT LIKE '%.example.test%'";
+    const row = this.db.prepare(`SELECT COUNT(*) AS c FROM lecteurs WHERE ${cond}`).get() as {
+      c: number;
+    };
+    return Number(row.c);
+  }
+
+  getLecteursBatchForQuality(
+    onlyUnknown: boolean,
+    afterId: number,
+    limit: number,
+  ): Array<LecteurRecord & { url_source: string; titre: string }> {
+    const safeLimit = Math.max(1, Math.min(2000, Math.round(limit)));
+    const qualCond = onlyUnknown ? "AND COALESCE(l.qualite, 'Inconnue') = 'Inconnue'" : '';
+    const rows = this.db
+      .prepare(
+        `SELECT l.*, f.url_source, f.titre
+         FROM lecteurs l
+         JOIN films f ON f.id = l.film_id
+         WHERE l.id > ? AND l.statut = 'actif' AND l.url_iframe NOT LIKE '%.example.test%' ${qualCond}
+         ORDER BY l.id ASC
+         LIMIT ?`,
+      )
+      .all(afterId, safeLimit);
+    return rows as unknown as Array<LecteurRecord & { url_source: string; titre: string }>;
   }
 
   getLecteursBatch(
@@ -1972,6 +2348,7 @@ export class MovieStorage {
            f.lastmod AS f_lastmod, f.date_ajout AS f_date_ajout,
            l.id AS l_id, l.film_id AS l_film_id, l.nom_serveur AS l_nom_serveur,
            l.fournisseur AS l_fournisseur, l.langue AS l_langue,
+           COALESCE(l.qualite, 'Inconnue') AS l_qualite,
            l.url_iframe AS l_url_iframe, l.statut AS l_statut,
            l.date_verification AS l_date_verification
          FROM lecteurs l
@@ -2006,6 +2383,7 @@ export class MovieStorage {
         nom_serveur: String(r.l_nom_serveur),
         fournisseur: String(r.l_fournisseur),
         langue: String(r.l_langue),
+        qualite: normalizeQuality(String(r.l_qualite || 'Inconnue')),
         url_iframe: String(r.l_url_iframe),
         statut: r.l_statut === 'mort' ? ('mort' as const) : ('actif' as const),
         date_verification: String(r.l_date_verification),
@@ -2098,6 +2476,7 @@ export class MovieStorage {
             nom_serveur: null,
             fournisseur: null,
             langue: null,
+            qualite: null,
             url_iframe: null,
             statut: null,
             date_verification: null,
@@ -2122,6 +2501,7 @@ export class MovieStorage {
               nom_serveur: l.nom_serveur,
               fournisseur: l.fournisseur,
               langue: l.langue,
+              qualite: l.qualite || 'Inconnue',
               url_iframe: l.url_iframe,
               statut: l.statut,
               date_verification: l.date_verification,
@@ -2424,6 +2804,7 @@ export class MovieStorage {
       enabled: number;
       interval_minutes: number;
       run_health_check: number;
+      run_quality_check?: number | null;
       engine_mode: string;
       concurrency: number | null;
       delay_min_sec: number;
@@ -2441,6 +2822,7 @@ export class MovieStorage {
       enabled: Boolean(row.enabled),
       interval_minutes: Number(row.interval_minutes) || 360,
       run_health_check: Boolean(row.run_health_check),
+      run_quality_check: row.run_quality_check == null ? true : Boolean(row.run_quality_check),
       engine_mode: row.engine_mode === 'http' ? 'http' : 'playwright',
       concurrency,
       delay_min_sec: Number.isFinite(rawMin) && rawMin >= 0 ? rawMin : 2,
@@ -2465,6 +2847,14 @@ export class MovieStorage {
         : curr.run_health_check
           ? 1
           : 0;
+    const runQualityCheck =
+      partial.run_quality_check !== undefined
+        ? partial.run_quality_check
+          ? 1
+          : 0
+        : curr.run_quality_check
+          ? 1
+          : 0;
     const engineMode =
       partial.engine_mode === 'http' || partial.engine_mode === 'playwright'
         ? partial.engine_mode
@@ -2487,7 +2877,7 @@ export class MovieStorage {
     this.db
       .prepare(
         `UPDATE autopilot_config
-         SET enabled = ?, interval_minutes = ?, run_health_check = ?,
+         SET enabled = ?, interval_minutes = ?, run_health_check = ?, run_quality_check = ?,
              engine_mode = ?, concurrency = ?, delay_min_sec = ?, delay_max_sec = ?,
              last_run_at = ?, next_run_at = ?
          WHERE id = 1`,
@@ -2496,6 +2886,7 @@ export class MovieStorage {
         enabled,
         interval,
         runHealthCheck,
+        runQualityCheck,
         engineMode,
         concurrency,
         delayMin,

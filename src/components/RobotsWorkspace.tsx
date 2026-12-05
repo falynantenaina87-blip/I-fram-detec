@@ -10,8 +10,10 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Sparkles,
   Square,
   Terminal,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { SupabaseStatusBar } from './SupabaseStatusWindow';
@@ -52,11 +54,14 @@ interface RobotsWorkspaceProps {
   onResumeBatch: () => Promise<void>;
   onStopBatch: () => Promise<void>;
   onStartHealthCheck: (onlyActive: boolean) => Promise<void>;
+  onStartQualityCheck: (onlyUnknown: boolean) => Promise<void>;
+  onPurgeDeadLinks: () => Promise<void>;
   onTestSingleMovie: (url: string) => Promise<SingleMovieTestResult | null>;
   onUpdateAutopilot: (partial: {
     enabled?: boolean;
     interval_minutes?: number;
     run_health_check?: boolean;
+    run_quality_check?: boolean;
     engine_mode?: 'playwright' | 'http';
     concurrency?: number;
     delay_min_sec?: number;
@@ -125,6 +130,8 @@ export function RobotsWorkspace({
   onResumeBatch,
   onStopBatch,
   onStartHealthCheck,
+  onStartQualityCheck,
+  onPurgeDeadLinks,
   onTestSingleMovie,
   onUpdateAutopilot,
   onRunAutopilotNow,
@@ -138,6 +145,8 @@ export function RobotsWorkspace({
   const [discoverLoading, setDiscoverLoading] = useState(false);
   const [importLoading, setImportLoading] = useState(false);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [confirmPurgeDead, setConfirmPurgeDead] = useState(false);
+  const [purgeBusy, setPurgeBusy] = useState(false);
   const sitemapFileInputRef = useRef<HTMLInputElement | null>(null);
   const [browserNotifPermission, setBrowserNotifPermission] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window
@@ -459,6 +468,19 @@ export function RobotsWorkspace({
                   <span>Vérifier automatiquement les liens actifs après l’extraction</span>
                 </label>
 
+                <label className="flex items-center gap-2 text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={autopilot.runQualityCheck}
+                    disabled={autopilotBusy}
+                    onChange={(e) => {
+                      void onUpdateAutopilot({ run_quality_check: e.target.checked });
+                    }}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span>Détecter la qualité vidéo (1080p/720p) après le sitemap et l’extraction</span>
+                </label>
+
                 <dl className="grid grid-cols-2 gap-3 pt-1">
                   <div>
                     <dt className="text-slate-500">Dernier cycle</dt>
@@ -672,9 +694,9 @@ export function RobotsWorkspace({
         </div>
       </section>
 
-      {/* Les 3 robots prêts à l'emploi */}
+      {/* Les 4 robots prêts à l'emploi */}
       <section aria-label="Robots disponibles">
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
           {/* Robot 1 : Sitemap XML */}
           <article className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6">
             <div>
@@ -1011,23 +1033,177 @@ export function RobotsWorkspace({
               )}
             </div>
 
+            <div className="mt-6 space-y-2.5">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={() => onStartHealthCheck(true)}
+                  disabled={isBusy || stats.lecteurs_actifs === 0}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span>Vérifier actifs</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStartHealthCheck(false)}
+                  disabled={isBusy || stats.total_lecteurs === 0}
+                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <span>Tout auditer</span>
+                </button>
+              </div>
+
+              {stats.lecteurs_morts > 0 && (
+                confirmPurgeDead ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900">
+                    <span className="font-medium">
+                      Supprimer {stats.lecteurs_morts} lien(s) mort(s) ?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy || purgeBusy}
+                        onClick={async () => {
+                          setPurgeBusy(true);
+                          try {
+                            await onPurgeDeadLinks();
+                          } finally {
+                            setPurgeBusy(false);
+                            setConfirmPurgeDead(false);
+                          }
+                        }}
+                        className="rounded-md bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        {purgeBusy ? 'Suppression...' : 'Confirmer'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={purgeBusy}
+                        onClick={() => setConfirmPurgeDead(false)}
+                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmPurgeDead(true)}
+                    disabled={isBusy || purgeBusy}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Purger {stats.lecteurs_morts} lien(s) mort(s) (libère Supabase)</span>
+                  </button>
+                )
+              )}
+            </div>
+          </article>
+
+          {/* Robot 4 : Détecteur de Qualité Vidéo */}
+          <article className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6">
+            <div>
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  04. Robot Détecteur de Qualité
+                </h2>
+                <Sparkles className="h-4 w-4 text-slate-400" aria-hidden="true" />
+              </div>
+              <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                Analyse les lecteurs actifs déjà en base (tags + manifestes <code className="font-mono text-xs text-slate-800">.m3u8</code> en parallèle x14) sans ré-analyser les 99k fiches.
+              </p>
+
+              <dl className="mt-5 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 text-xs">
+                <div>
+                  <dt className="text-slate-500">Qualité connue</dt>
+                  <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-slate-900">
+                    {stats.lecteurs_qualite_connue} / {stats.lecteurs_actifs}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">HD / 1080p+</dt>
+                  <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-blue-700">
+                    {stats.lecteurs_hd_ou_plus}
+                  </dd>
+                </div>
+              </dl>
+
+              {robotStatus.activeRobot === 'quality_check' && (
+                <div className="mt-4 rounded-lg border border-blue-100 bg-blue-50/70 px-3 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 font-mono tabular-nums text-blue-900">
+                    <span>
+                      {robotStatus.current}/{robotStatus.total} ({progressPct}%)
+                    </span>
+                    <span className="font-semibold">Restant : {etaText}</span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-blue-200">
+                    <div
+                      className="h-full bg-blue-600 transition-all duration-300"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                  <p className="mt-1 font-mono text-[11px] tabular-nums text-blue-700">
+                    Vitesse : {speedText} · Identifiées : {robotStatus.playersSaved}
+                  </p>
+                </div>
+              )}
+            </div>
+
             <div className="mt-6 flex flex-col gap-2 sm:flex-row">
-              <button
-                type="button"
-                onClick={() => onStartHealthCheck(true)}
-                disabled={isBusy || stats.lecteurs_actifs === 0}
-                className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <span>Vérifier actifs</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onStartHealthCheck(false)}
-                disabled={isBusy || stats.total_lecteurs === 0}
-                className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <span>Tout auditer</span>
-              </button>
+              {robotStatus.activeRobot === 'quality_check' &&
+              (robotStatus.status === 'running' || robotStatus.status === 'paused') ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={robotStatus.status === 'paused' ? onResumeBatch : onPauseBatch}
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50"
+                  >
+                    {robotStatus.status === 'paused' ? (
+                      <>
+                        <Play className="h-4 w-4" aria-hidden="true" />
+                        <span>Reprendre</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="h-4 w-4" aria-hidden="true" />
+                        <span>Pause</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onStopBatch}
+                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-red-600 px-3 py-2.5 text-sm font-medium text-white hover:bg-red-700"
+                  >
+                    <Square className="h-4 w-4" aria-hidden="true" />
+                    <span>Arrêter</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onStartQualityCheck(true)}
+                    disabled={
+                      isBusy ||
+                      stats.lecteurs_actifs === 0 ||
+                      stats.lecteurs_qualite_connue >= stats.lecteurs_actifs
+                    }
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-3 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                  >
+                    <span>Analyser inconnus</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onStartQualityCheck(false)}
+                    disabled={isBusy || stats.lecteurs_actifs === 0}
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span>Tout ré-analyser</span>
+                  </button>
+                </>
+              )}
             </div>
           </article>
         </div>
@@ -1086,6 +1262,7 @@ export function RobotsWorkspace({
                     <tr className="border-b border-slate-200 text-slate-500">
                       <th className="py-2 pr-4 font-medium">Serveur</th>
                       <th className="py-2 pr-4 font-medium">Langue</th>
+                      <th className="py-2 pr-4 font-medium">Qualité</th>
                       <th className="py-2 pr-4 font-medium">URL Iframe</th>
                       <th className="py-2 font-medium">Statut</th>
                     </tr>
@@ -1095,6 +1272,9 @@ export function RobotsWorkspace({
                       <tr key={l.url_iframe}>
                         <td className="py-2.5 pr-4 font-medium text-slate-900">{l.nom_serveur}</td>
                         <td className="py-2.5 pr-4 font-mono text-slate-700">{l.langue}</td>
+                        <td className="py-2.5 pr-4 font-mono font-medium text-blue-700">
+                          {l.qualite || 'Inconnue'}
+                        </td>
                         <td className="max-w-md truncate py-2.5 pr-4 font-mono text-slate-600">
                           {l.url_iframe}
                         </td>

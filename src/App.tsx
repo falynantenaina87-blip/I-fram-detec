@@ -24,6 +24,8 @@ const INITIAL_STATS: CatalogStats = {
   total_lecteurs: 0,
   lecteurs_actifs: 0,
   lecteurs_morts: 0,
+  lecteurs_qualite_connue: 0,
+  lecteurs_hd_ou_plus: 0,
 };
 
 const INITIAL_CONFIG: RuntimeConfigStatus = {
@@ -66,6 +68,7 @@ const INITIAL_ROBOT_STATUS: RobotStatusSnapshot = {
     runningCycle: false,
     intervalMinutes: 360,
     runHealthCheck: true,
+    runQualityCheck: true,
     engineMode: 'playwright',
     concurrency: 3,
     delayMinSec: 2,
@@ -447,10 +450,52 @@ export default function App() {
     }
   };
 
+  const handleStartQualityCheck = async (onlyUnknown: boolean) => {
+    const res = await postAction('/api/robots/quality-check/start', { onlyUnknown });
+    if (res) {
+      setBanner({ kind: 'info', message: 'Robot Détecteur de Qualité démarré.' });
+    }
+  };
+
+  const handlePurgeDeadLinks = async () => {
+    setBanner(null);
+    const res = await fetch('/api/catalog/purge-dead-links', { method: 'POST' });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      result?: {
+        localLecteursDeleted: number;
+        localEmptyFilmsDeleted: number;
+        supabaseLecteursDeleted: number;
+      };
+    };
+    await fetchConfigAndRobotStatus();
+    await fetchStatsOnly();
+    await checkSupabaseStatus();
+    if (activeTab === 'catalog') {
+      await fetchCatalog();
+    }
+    if (!res.ok || data.ok === false) {
+      setBanner({
+        kind: 'error',
+        message: data.error || 'Échec de la suppression des liens morts.',
+      });
+      return;
+    }
+    const r = data.result;
+    setBanner({
+      kind: 'info',
+      message: r
+        ? `Purge terminée : ${r.localLecteursDeleted} lien(s) mort(s) supprimé(s) (${r.supabaseLecteursDeleted} sur Supabase), ${r.localEmptyFilmsDeleted} fiche(s) vide(s) retirée(s).`
+        : 'Liens morts supprimés.',
+    });
+  };
+
   const handleUpdateAutopilot = async (partial: {
     enabled?: boolean;
     interval_minutes?: number;
     run_health_check?: boolean;
+    run_quality_check?: boolean;
     engine_mode?: 'playwright' | 'http';
     concurrency?: number;
     delay_min_sec?: number;
@@ -640,6 +685,8 @@ export default function App() {
             onResumeBatch={handleResumeBatch}
             onStopBatch={handleStopBatch}
             onStartHealthCheck={handleStartHealthCheck}
+            onStartQualityCheck={handleStartQualityCheck}
+            onPurgeDeadLinks={handlePurgeDeadLinks}
             onTestSingleMovie={handleTestSingleMovie}
             onUpdateAutopilot={handleUpdateAutopilot}
             onRunAutopilotNow={handleRunAutopilotNow}

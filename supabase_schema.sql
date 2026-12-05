@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS public.lecteurs (
   nom_serveur TEXT NOT NULL,
   fournisseur TEXT NOT NULL DEFAULT 'Iframe',
   langue TEXT NOT NULL DEFAULT 'Inconnue',
+  qualite TEXT NOT NULL DEFAULT 'Inconnue',
   url_iframe TEXT NOT NULL,
   statut TEXT NOT NULL DEFAULT 'actif' CHECK (statut IN ('actif', 'mort')),
   date_verification TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS public.lecteurs (
 );
 
 ALTER TABLE public.lecteurs ADD COLUMN IF NOT EXISTS fournisseur TEXT NOT NULL DEFAULT 'Iframe';
+ALTER TABLE public.lecteurs ADD COLUMN IF NOT EXISTS qualite TEXT NOT NULL DEFAULT 'Inconnue';
 
 CREATE TABLE IF NOT EXISTS public.sitemap_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -59,6 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_films_media_type ON public.films(media_type);
 CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON public.films(cle_tri);
 CREATE INDEX IF NOT EXISTS idx_lecteurs_film_id ON public.lecteurs(film_id);
 CREATE INDEX IF NOT EXISTS idx_lecteurs_statut ON public.lecteurs(statut);
+CREATE INDEX IF NOT EXISTS idx_lecteurs_qualite ON public.lecteurs(qualite);
 
 -- Droits requis pour la clé serveur (SUPABASE_SERVICE_ROLE_KEY)
 GRANT USAGE ON SCHEMA public TO service_role;

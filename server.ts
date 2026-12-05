@@ -262,6 +262,7 @@ async function startServer(): Promise<void> {
         'nom_serveur',
         'fournisseur',
         'langue',
+        'qualite',
         'url_iframe',
         'statut',
         'date_verification',
@@ -312,6 +313,24 @@ async function startServer(): Promise<void> {
   app.delete('/api/catalog/clear', (_req: Request, res: Response) => {
     storage.clearAll();
     res.json({ ok: true, stats: storage.getStats() });
+  });
+
+  app.post('/api/catalog/purge-dead-links', async (_req: Request, res: Response) => {
+    try {
+      const result = await orchestrator.purgeDeadLinks();
+      res.status(result.error ? 400 : 200).json({
+        ok: !result.error,
+        result,
+        stats: storage.getStats(),
+        status: orchestrator.getStatusSnapshot(),
+        error: result.error,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Impossible de purger les liens morts',
+      });
+    }
   });
 
   // Robots Status & Control
@@ -460,6 +479,19 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/robots/quality-check/start', (req: Request, res: Response) => {
+    const onlyUnknown = req.body?.onlyUnknown !== false;
+    try {
+      orchestrator.startQualityCheck(onlyUnknown);
+      res.json({ ok: true, status: orchestrator.getStatusSnapshot() });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Impossible de démarrer le détecteur de qualité',
+      });
+    }
+  });
+
   app.post('/api/robots/autopilot/config', (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const updated = orchestrator.updateAutopilotSettings({
@@ -468,6 +500,8 @@ async function startServer(): Promise<void> {
         typeof body.interval_minutes === 'number' ? body.interval_minutes : undefined,
       run_health_check:
         typeof body.run_health_check === 'boolean' ? body.run_health_check : undefined,
+      run_quality_check:
+        typeof body.run_quality_check === 'boolean' ? body.run_quality_check : undefined,
       engine_mode:
         body.engine_mode === 'http' || body.engine_mode === 'playwright'
           ? body.engine_mode
@@ -487,18 +521,6 @@ async function startServer(): Promise<void> {
       res.status(400).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Cycle autonome déjà en cours',
-      });
-    }
-  });
-
-  app.post('/api/robots/reanalyze-all', (_req: Request, res: Response) => {
-    try {
-      orchestrator.triggerFullReanalysisFromScratch();
-      res.json({ ok: true, status: orchestrator.getStatusSnapshot() });
-    } catch (err) {
-      res.status(400).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'Un robot est déjà actif',
       });
     }
   });

@@ -228,6 +228,16 @@ export function SupabaseStatusDialog({
           </div>
         )}
 
+        {status?.ok && status.qualiteColumnReady === false && (
+          <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+            Colonne <code className="font-mono">qualite</code> absente dans Supabase : exécutez{' '}
+            <code className="font-mono">
+              ALTER TABLE public.lecteurs ADD COLUMN IF NOT EXISTS qualite TEXT NOT NULL DEFAULT &apos;Inconnue&apos;;
+            </code>{' '}
+            dans l’éditeur SQL Supabase pour sauvegarder les qualités détectées en ligne.
+          </div>
+        )}
+
         {syncing && syncProgress && syncProgress.total > 0 && (
           <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs text-blue-950">
             <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
