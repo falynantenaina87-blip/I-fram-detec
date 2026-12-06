@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { MovieStorage } from './db.ts';
 
 function withTempStorage(fn: (storage: MovieStorage) => Promise<void> | void): Promise<void> | void {
@@ -418,7 +419,7 @@ test('syncLecteurStatusesBatchToSupabase bulk-patches unchanged statuses and upd
         { status: 200 },
       );
     }
-    return new Response('', { status: 204 });
+    return new Response(null, { status: 204 });
   }) as typeof fetch;
 
   try {
@@ -598,15 +599,15 @@ test('syncLecteurQualitiesBatchToSupabase detects missing column gracefully and 
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (simulateMissing && url.includes('select=qualite')) {
+    if (simulateMissing && url.includes('qualite')) {
       return new Response('column lecteurs.qualite does not exist', { status: 400 });
     }
-    if (url.includes('select=qualite')) {
+    if (url.includes('qualite')) {
       return new Response('[]', { status: 200 });
     }
     if (init?.method === 'PATCH') {
       patchUrls.push(url);
-      return new Response('', { status: 204 });
+      return new Response(null, { status: 204 });
     }
     return new Response('[]', { status: 200 });
   }) as typeof fetch;
@@ -690,5 +691,69 @@ test('listEmptyFilmUrls and purgeEmptyFilmsLocal remove 0-lecteur real films whi
     assert.ok(remainingCatalog.films.some((f) => f.url_source === orphanDemoUrl));
     assert.ok(!remainingCatalog.films.some((f) => f.url_source === orphanRealUrl));
   });
+});
+
+test('legacy database without run_quality_check or concurrency migrates seamlessly on startup', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-legacy-db-'));
+  const dbPath = path.join(dir, 'legacy.db');
+
+  try {
+    // 1. Simuler une base SQLite Render préexistante avec l'ancien schéma sans run_quality_check ni concurrency
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE films (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        titre TEXT NOT NULL,
+        url_source TEXT NOT NULL UNIQUE,
+        tmdb_id TEXT,
+        date_ajout TEXT NOT NULL
+      );
+
+      CREATE TABLE lecteurs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        film_id INTEGER NOT NULL,
+        nom_serveur TEXT NOT NULL,
+        langue TEXT NOT NULL DEFAULT 'Inconnue',
+        url_iframe TEXT NOT NULL,
+        statut TEXT NOT NULL DEFAULT 'actif',
+        date_verification TEXT NOT NULL,
+        UNIQUE (film_id, url_iframe)
+      );
+
+      CREATE TABLE autopilot_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 1,
+        interval_minutes INTEGER NOT NULL DEFAULT 360,
+        run_health_check INTEGER NOT NULL DEFAULT 1,
+        engine_mode TEXT NOT NULL DEFAULT 'playwright',
+        delay_min_sec REAL NOT NULL DEFAULT 2,
+        delay_max_sec REAL NOT NULL DEFAULT 4,
+        last_run_at TEXT,
+        next_run_at TEXT
+      );
+
+      INSERT INTO autopilot_config (id, enabled, interval_minutes, run_health_check, engine_mode, delay_min_sec, delay_max_sec)
+      VALUES (1, 1, 360, 1, 'playwright', 2, 4);
+    `);
+    legacy.close();
+
+    // 2. Ouvrir avec MovieStorage : cela ne doit pas lever l'erreur "table autopilot_config has no column named run_quality_check"
+    const storage = new MovieStorage(dbPath);
+    const cfg = storage.getAutopilotConfig();
+
+    assert.equal(cfg.enabled, true);
+    assert.equal(cfg.run_health_check, true);
+    assert.equal(cfg.run_quality_check, true);
+    assert.equal(cfg.concurrency, 3);
+
+    // Vérifier que la colonne est bien présente dans la table
+    const checkDb = new DatabaseSync(dbPath);
+    const cols = (checkDb.prepare('PRAGMA table_info(autopilot_config)').all() as Array<{ name: string }>).map((c) => c.name);
+    assert.ok(cols.includes('run_quality_check'));
+    assert.ok(cols.includes('concurrency'));
+    checkDb.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 

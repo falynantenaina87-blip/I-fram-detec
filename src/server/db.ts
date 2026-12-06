@@ -243,21 +243,6 @@ export class MovieStorage {
       CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON robot_notifications(created_at DESC);
     `);
 
-    const defaultEnabled = process.env.AUTO_PILOT_ENABLED === 'false' ? 0 : 1;
-    const rawInterval = Number(process.env.AUTO_PILOT_INTERVAL_MINUTES || 360);
-    const defaultInterval = Number.isFinite(rawInterval) && rawInterval >= 5 ? Math.round(rawInterval) : 360;
-    const isRender = Boolean(process.env.RENDER);
-    const defaultEngine = isRender ? 'http' : 'playwright';
-    const defaultConcurrency = isRender ? 6 : 3;
-    const defaultDelayMin = isRender ? 0.15 : 2;
-    const defaultDelayMax = isRender ? 0.5 : 4;
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO autopilot_config (
-          id, enabled, interval_minutes, run_health_check, run_quality_check, engine_mode, concurrency, delay_min_sec, delay_max_sec
-        ) VALUES (1, ?, ?, 1, 1, ?, ?, ?, ?)`,
-      )
-      .run(defaultEnabled, defaultInterval, defaultEngine, defaultConcurrency, defaultDelayMin, defaultDelayMax);
   }
 
   private runMigrationsAndNormalizeExisting(): void {
@@ -274,6 +259,8 @@ export class MovieStorage {
       ['annee', 'ALTER TABLE films ADD COLUMN annee INTEGER'],
       ['slug', 'ALTER TABLE films ADD COLUMN slug TEXT'],
       ['cle_tri', 'ALTER TABLE films ADD COLUMN cle_tri TEXT'],
+      ['tmdb_id', 'ALTER TABLE films ADD COLUMN tmdb_id TEXT'],
+      ['lastmod', 'ALTER TABLE films ADD COLUMN lastmod TEXT'],
     ];
 
     for (const [col, sql] of filmAlterStatements) {
@@ -288,6 +275,9 @@ export class MovieStorage {
     if (!lectCols.includes('fournisseur')) {
       this.db.exec("ALTER TABLE lecteurs ADD COLUMN fournisseur TEXT NOT NULL DEFAULT 'Iframe'");
     }
+    if (!lectCols.includes('langue')) {
+      this.db.exec("ALTER TABLE lecteurs ADD COLUMN langue TEXT NOT NULL DEFAULT 'Inconnue'");
+    }
     if (!lectCols.includes('qualite')) {
       this.db.exec("ALTER TABLE lecteurs ADD COLUMN qualite TEXT NOT NULL DEFAULT 'Inconnue'");
     }
@@ -298,9 +288,37 @@ export class MovieStorage {
     if (!autoCols.includes('concurrency')) {
       this.db.exec('ALTER TABLE autopilot_config ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 3');
     }
+    if (!autoCols.includes('run_health_check')) {
+      this.db.exec('ALTER TABLE autopilot_config ADD COLUMN run_health_check INTEGER NOT NULL DEFAULT 1');
+    }
     if (!autoCols.includes('run_quality_check')) {
       this.db.exec('ALTER TABLE autopilot_config ADD COLUMN run_quality_check INTEGER NOT NULL DEFAULT 1');
     }
+
+    const defaultEnabled = process.env.AUTO_PILOT_ENABLED === 'false' ? 0 : 1;
+    const rawInterval = Number(process.env.AUTO_PILOT_INTERVAL_MINUTES || 360);
+    const defaultInterval = Number.isFinite(rawInterval) && rawInterval >= 5 ? Math.round(rawInterval) : 360;
+    const isRender = Boolean(process.env.RENDER);
+    const defaultEngine = isRender ? 'http' : 'playwright';
+    const defaultConcurrency = isRender ? 6 : 3;
+    const defaultDelayMin = isRender ? 0.15 : 2;
+    const defaultDelayMax = isRender ? 0.5 : 4;
+
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO autopilot_config (
+          id, enabled, interval_minutes, run_health_check, run_quality_check, engine_mode, concurrency, delay_min_sec, delay_max_sec
+        ) VALUES (1, ?, ?, 1, 1, ?, ?, ?, ?)`,
+      )
+      .run(defaultEnabled, defaultInterval, defaultEngine, defaultConcurrency, defaultDelayMin, defaultDelayMax);
+
+    this.db.exec(`
+      UPDATE autopilot_config
+      SET run_quality_check = COALESCE(run_quality_check, 1),
+          run_health_check = COALESCE(run_health_check, 1),
+          concurrency = COALESCE(concurrency, 3)
+      WHERE id = 1;
+    `);
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_films_media_type ON films(media_type);
