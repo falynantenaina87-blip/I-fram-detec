@@ -1116,13 +1116,13 @@ export function RobotsWorkspace({
 
               <dl className="mt-5 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 text-xs">
                 <div>
-                  <dt className="text-slate-500">Qualité connue</dt>
+                  <dt className="text-slate-500">Résolution vérifiée</dt>
                   <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-slate-900">
                     {stats.lecteurs_qualite_connue} / {stats.lecteurs_actifs}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-slate-500">HD / 1080p+</dt>
+                  <dt className="text-slate-500">Flux HD+ (720p/1080p/4K)</dt>
                   <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-blue-700">
                     {stats.lecteurs_hd_ou_plus}
                   </dd>

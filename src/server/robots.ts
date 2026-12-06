@@ -607,17 +607,6 @@ export class RobotOrchestrator {
       rawLabel: hints?.rawLabel,
     });
 
-    if (
-      labelQuality === '4K' ||
-      labelQuality === '1080p' ||
-      labelQuality === '720p' ||
-      labelQuality === '480p' ||
-      labelQuality === '360p' ||
-      labelQuality === 'CAM'
-    ) {
-      return { statut: 'actif', qualite: labelQuality, detail: 'Label serveur' };
-    }
-
     try {
       const safeUrl = validatePublicHttpUrl(iframeUrl);
       const controller = new AbortController();
@@ -698,11 +687,28 @@ export class RobotOrchestrator {
         }
       }
 
-      const best = pickBestQuality([labelQuality, hlsQuality, htmlQuality]);
+      // Priorité absolue : 1. Résolution mesurée HLS (.m3u8), 2. Embed HTML explicite (1080p, 720p, etc.), 3. Label explicite
+      let resolvedQuality: VideoQuality = 'Inconnue';
+      let detail = 'Inconnue';
+
+      if (hlsQuality !== 'Inconnue') {
+        resolvedQuality = hlsQuality;
+        detail = `HLS manifest (${hlsQuality})`;
+      } else if (htmlQuality !== 'Inconnue' && htmlQuality !== 'HD' && htmlQuality !== 'SD') {
+        resolvedQuality = htmlQuality;
+        detail = `Embed HTML (${htmlQuality})`;
+      } else if (labelQuality !== 'Inconnue') {
+        resolvedQuality = labelQuality;
+        detail = `Label (${labelQuality})`;
+      } else if (htmlQuality === 'HD' || htmlQuality === 'SD') {
+        resolvedQuality = htmlQuality;
+        detail = `Embed HTML (${htmlQuality})`;
+      }
+
       return {
         statut: 'actif',
-        qualite: best,
-        detail: hlsQuality !== 'Inconnue' ? 'HLS manifest' : htmlQuality !== 'Inconnue' ? 'Embed HTML' : 'Inconnue',
+        qualite: resolvedQuality,
+        detail,
       };
     } catch (err) {
       return {

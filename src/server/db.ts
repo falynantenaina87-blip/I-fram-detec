@@ -2039,10 +2039,12 @@ export class MovieStorage {
       .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'mort'")
       .get() as { c: number };
     const qualKnownRow = this.db
-      .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND COALESCE(qualite, 'Inconnue') != 'Inconnue'")
+      .prepare(
+        "SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND COALESCE(qualite, 'Inconnue') NOT IN ('Inconnue', 'HD', 'SD')",
+      )
       .get() as { c: number };
     const qualHdRow = this.db
-      .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND qualite IN ('4K', '1080p', '720p', 'HD')")
+      .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND qualite IN ('4K', '1080p', '720p')")
       .get() as { c: number };
 
     return {
@@ -2078,7 +2080,7 @@ export class MovieStorage {
 
   countLecteursForQuality(onlyUnknown = true): number {
     const cond = onlyUnknown
-      ? "statut = 'actif' AND COALESCE(qualite, 'Inconnue') = 'Inconnue' AND url_iframe NOT LIKE '%.example.test%'"
+      ? "statut = 'actif' AND COALESCE(qualite, 'Inconnue') IN ('Inconnue', 'HD', 'SD') AND url_iframe NOT LIKE '%.example.test%'"
       : "statut = 'actif' AND url_iframe NOT LIKE '%.example.test%'";
     const row = this.db.prepare(`SELECT COUNT(*) AS c FROM lecteurs WHERE ${cond}`).get() as {
       c: number;
@@ -2092,7 +2094,7 @@ export class MovieStorage {
     limit: number,
   ): Array<LecteurRecord & { url_source: string; titre: string }> {
     const safeLimit = Math.max(1, Math.min(2000, Math.round(limit)));
-    const qualCond = onlyUnknown ? "AND COALESCE(l.qualite, 'Inconnue') = 'Inconnue'" : '';
+    const qualCond = onlyUnknown ? "AND COALESCE(l.qualite, 'Inconnue') IN ('Inconnue', 'HD', 'SD')" : '';
     const rows = this.db
       .prepare(
         `SELECT l.*, f.url_source, f.titre

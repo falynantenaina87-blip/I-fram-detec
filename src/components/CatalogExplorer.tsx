@@ -62,6 +62,63 @@ function summarizeLanguages(film: FilmWithLecteurs): string {
   return langs.length > 0 ? langs.join(' / ') : '—';
 }
 
+function renderQualityBadge(qual?: string | null) {
+  const q = qual || 'Inconnue';
+  if (q === '4K') {
+    return (
+      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold bg-purple-100 text-purple-800 border border-purple-200">
+        4K
+      </span>
+    );
+  }
+  if (q === '1080p') {
+    return (
+      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold bg-blue-100 text-blue-800 border border-blue-200">
+        1080p
+      </span>
+    );
+  }
+  if (q === '720p') {
+    return (
+      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+        720p
+      </span>
+    );
+  }
+  if (q === '480p') {
+    return (
+      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+        480p
+      </span>
+    );
+  }
+  if (q === '360p') {
+    return (
+      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200">
+        360p
+      </span>
+    );
+  }
+  if (q === 'CAM') {
+    return (
+      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold bg-red-100 text-red-800 border border-red-200">
+        CAM
+      </span>
+    );
+  }
+  if (q === 'HD') {
+    return (
+      <span
+        className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium bg-slate-100 text-slate-600 border border-slate-200"
+        title="Label bouton indicatif, pas encore audité par le robot"
+      >
+        HD (non sondé)
+      </span>
+    );
+  }
+  return <span className="font-mono text-slate-400">Inconnue</span>;
+}
+
 export function CatalogExplorer({
   films,
   links,

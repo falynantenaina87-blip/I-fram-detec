@@ -845,10 +845,10 @@ const QUALITY_PRIORITY: Record<VideoQuality, number> = {
   '4K': 0,
   '1080p': 1,
   '720p': 2,
-  HD: 3,
-  '480p': 4,
-  SD: 5,
-  '360p': 6,
+  '480p': 3,
+  '360p': 4,
+  HD: 5,
+  SD: 6,
   CAM: 7,
   Inconnue: 8,
 };
@@ -913,7 +913,13 @@ export function inferQualityFromLabels(params: {
     }
   }
 
-  return pickBestQuality([fromLabels, fromUrl]);
+  const best = pickBestQuality([fromLabels, fromUrl]);
+  // Les mentions génériques "HD" sur un bouton de serveur ou nom de lecteur ne sont que du marketing.
+  // On ne doit pas considérer un lecteur comme ayant une qualité résolue si ce n'est qu'un label "HD".
+  if (best === 'HD' || best === 'SD') {
+    return 'Inconnue';
+  }
+  return best;
 }
 
 function qualityFromDimensions(width: number, height: number): VideoQuality {
