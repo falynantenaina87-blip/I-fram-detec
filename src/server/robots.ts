@@ -161,6 +161,40 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function getContainerMemoryUsageBytes(): number | null {
+  for (const cgroupPath of [
+    '/sys/fs/cgroup/memory.current',
+    '/sys/fs/cgroup/memory/memory.usage_in_bytes',
+  ]) {
+    try {
+      if (fs.existsSync(cgroupPath)) {
+        const raw = fs.readFileSync(cgroupPath, 'utf8').trim();
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0 && parsed < 64 * 1024 * 1024 * 1024) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignorer
+    }
+  }
+  return null;
+}
+
+function isRenderMemoryTightForChromium(forLaunch = true): boolean {
+  if (!process.env.RENDER) return false;
+  const nodeRss = process.memoryUsage().rss;
+  const cgroupBytes = getContainerMemoryUsageBytes();
+  if (forLaunch) {
+    if (nodeRss > 155 * 1024 * 1024) return true;
+    if (cgroupBytes !== null && cgroupBytes > 240 * 1024 * 1024) return true;
+    return false;
+  }
+  if (nodeRss > 195 * 1024 * 1024) return true;
+  if (cgroupBytes !== null && cgroupBytes > 370 * 1024 * 1024) return true;
+  return false;
+}
+
 export function detectChromiumExecutable(): string | undefined {
   const fromEnv = (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '').trim();
   if (fromEnv && fs.existsSync(fromEnv)) {
@@ -463,7 +497,7 @@ export class RobotOrchestrator {
     const pendingUpdateCount =
       this.totalDiscoveredCount === 0
         ? 0
-        : nowMs - this.cachedPendingCheckedAt > 5000
+        : !this.hydrating && nowMs - this.cachedPendingCheckedAt > 5000
           ? this.recomputePendingUpdateCount()
           : this.cachedPendingUpdateCount;
     const autoCfg = this.db.getAutopilotConfig();
@@ -1041,30 +1075,35 @@ export class RobotOrchestrator {
         }
       }
 
+      seenUrls.clear();
+
       // Si des URLs d'épisodes existent (/anime/nom/ep/), ignorer uniquement les fiches vitrines (/anime/nom/) parentes
-      const allNormalizedPaths = rawEntries.map((e) => {
+      const extractNormalizedPath = (rawUrl: string): string => {
         try {
-          return new URL(e.url).pathname.replace(/\/+$/, '');
+          return new URL(rawUrl).pathname.replace(/\/+$/, '');
         } catch {
-          return e.url.replace(/\/+$/, '');
+          return rawUrl.replace(/\/+$/, '');
         }
-      });
+      };
       const parentPrefixSet = new Set<string>();
-      for (const p of allNormalizedPaths) {
+      for (const e of rawEntries) {
+        const p = extractNormalizedPath(e.url);
         const parts = p.split('/').filter(Boolean);
         if (parts.length >= 3) {
           parentPrefixSet.add(`/${parts.slice(0, 2).join('/')}`);
         }
       }
 
-      const allEntries = rawEntries.filter((_, idx) => {
-        const p = allNormalizedPaths[idx];
+      const allEntries = rawEntries.filter((e) => {
+        const p = extractNormalizedPath(e.url);
         const parts = p.split('/').filter(Boolean);
         if (parts.length === 2 && parentPrefixSet.has(p)) {
           return false;
         }
         return true;
       });
+      parentPrefixSet.clear();
+      rawEntries.length = 0;
 
       const sortedEntries = allEntries.sort((a, b) =>
         a.url < b.url ? -1 : a.url > b.url ? 1 : 0,
@@ -1107,6 +1146,7 @@ export class RobotOrchestrator {
   private async extractMovieViaHttp(
     movieUrl: string,
     verifyDeadLinks: boolean,
+    options?: { onlyMyTv?: boolean },
   ): Promise<{
     mediaType: MediaType;
     titre: string;
@@ -1373,18 +1413,21 @@ export class RobotOrchestrator {
       }
     }
 
-    // 2c. Déballage HTTP léger des iframes conteneurs (/embed.php, /video.php) pour récupérer la vraie iframe finale
+    // 2c. Déballage HTTP léger (max 2 en parallèle pour limiter la RAM Cheerio) des iframes conteneurs (/embed.php, /video.php)
     let unresolvedContainerCount = 0;
     if (containerIframes.length > 0) {
-      await Promise.all(
-        containerIframes.map(async ({ url: containerUrl, hostLabel }, idx) => {
-          let unwrapped = false;
-          try {
-            const safeContainer = validatePublicHttpUrl(containerUrl);
-            const cResp = await fetch(safeContainer, {
-              headers: this.buildHeaders(movieUrl),
-              signal: AbortSignal.timeout(10000),
-            });
+      for (let cBase = 0; cBase < containerIframes.length; cBase += 2) {
+        const containerChunk = containerIframes.slice(cBase, cBase + 2);
+        await Promise.all(
+          containerChunk.map(async ({ url: containerUrl, hostLabel }, offset) => {
+            const idx = cBase + offset;
+            let unwrapped = false;
+            try {
+              const safeContainer = validatePublicHttpUrl(containerUrl);
+              const cResp = await fetch(safeContainer, {
+                headers: this.buildHeaders(movieUrl),
+                signal: AbortSignal.timeout(10000),
+              });
             if (cResp.ok) {
               const cHtml = await cResp.text();
               const embeddedInContainer = extractMadaraChapterSources(cHtml);
@@ -1457,11 +1500,12 @@ export class RobotOrchestrator {
           } catch {
             // Fallback silencieux si conteneur protégé JS
           }
-          if (!unwrapped) {
-            unresolvedContainerCount += 1;
-          }
-        }),
-      );
+            if (!unwrapped) {
+              unresolvedContainerCount += 1;
+            }
+          }),
+        );
+      }
     }
 
     // 3. Tentative d'appel direct /wp-json/coflix/v1/resolve si TMDB/PID détectés
@@ -1540,7 +1584,16 @@ export class RobotOrchestrator {
     }
 
     // 3b. Fallback Madara ?host=... si host-select propose des URLs redirect ou des options serveur sans thisChapterSources
-    if (embeddedSources.length === 0) {
+    const hasMyTvAlready = () =>
+      Array.from(lecteursMap.values()).some((l) =>
+        isMyTvPlayer({
+          urlIframe: l.url_iframe,
+          fournisseur: l.fournisseur,
+          nomServeur: l.nom_serveur,
+        }),
+      );
+
+    if (embeddedSources.length === 0 && !(options?.onlyMyTv && hasMyTvAlready())) {
       const candidateHosts: Array<{ url: string; label: string }> = [...hostSelectRedirects];
       if (candidateHosts.length === 0 && hostSelectQueryValues.length > 1) {
         const baseParsed = new URL(movieUrl);
@@ -1551,91 +1604,109 @@ export class RobotOrchestrator {
         }
       }
       if (candidateHosts.length > 0) {
-        const prioritizedHosts = [
-          ...candidateHosts.filter((h) => isMyTvPlayer({ rawLabel: h.label, urlIframe: h.url })),
-          ...candidateHosts.filter((h) => !isMyTvPlayer({ rawLabel: h.label, urlIframe: h.url })),
-        ];
-        const movieOriginHost = new URL(movieUrl).host;
-        await Promise.all(
-          prioritizedHosts.slice(0, 24).map(async ({ url: hostUrl, label }, idx) => {
-            try {
-              const safeHostUrl = validatePublicHttpUrl(hostUrl, movieOriginHost);
-              if (safeHostUrl === movieUrl) return;
-              const hResp = await fetch(safeHostUrl, {
-                headers: this.buildHeaders(movieUrl),
-                signal: AbortSignal.timeout(12000),
-              });
-              if (!hResp.ok) return;
-              const hHtml = await hResp.text();
-              const hSources = extractMadaraChapterSources(hHtml);
-              for (const srcItem of hSources) {
-                if (!lecteursMap.has(srcItem.iframeUrl)) {
-                  const playerInfo = normalizePlayerInfo({
-                    rawServerLabel: srcItem.serverLabel,
-                    rawItemLabel: srcItem.itemLabel || label,
-                    urlIframe: srcItem.iframeUrl,
-                    fallbackLang: episodeLang,
-                  });
-                  lecteursMap.set(srcItem.iframeUrl, {
-                    nom_serveur: playerInfo.nom_serveur,
-                    fournisseur: playerInfo.fournisseur,
-                    langue: playerInfo.langue,
-                    qualite: inferQualityFromLabels({
-                      nomServeur: playerInfo.nom_serveur,
-                      fournisseur: playerInfo.fournisseur,
-                      urlIframe: srcItem.iframeUrl,
-                      rawLabel: srcItem.itemLabel || label,
-                    }),
-                    url_iframe: srcItem.iframeUrl,
-                    statut: 'actif',
-                    detail: 'Madara host redirect',
-                  });
-                }
-              }
-              const $h = cheerio.load(hHtml);
-              $h('iframe').each((_, el) => {
-                const rawSrc = (
-                  $h(el).attr('src') ||
-                  $h(el).attr('data-src') ||
-                  $h(el).attr('data-lazy-src') ||
-                  $h(el).attr('data-litespeed-src') ||
-                  ''
-                ).trim();
-                if (!rawSrc || rawSrc.startsWith('about:')) return;
-                const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
-                if (
-                  src.startsWith('http') &&
-                  !isIgnoredIframeUrl(src) &&
-                  !isContainerIframeUrl(src) &&
-                  !lecteursMap.has(src)
-                ) {
-                  const playerInfo = normalizePlayerInfo({
-                    rawServerLabel: `Serveur ${idx + 1}`,
-                    rawItemLabel: label || undefined,
-                    urlIframe: src,
-                    fallbackLang: episodeLang,
-                  });
-                  lecteursMap.set(src, {
-                    nom_serveur: playerInfo.nom_serveur,
-                    fournisseur: playerInfo.fournisseur,
-                    langue: playerInfo.langue,
-                    qualite: inferQualityFromLabels({
-                      nomServeur: playerInfo.nom_serveur,
-                      fournisseur: playerInfo.fournisseur,
-                      urlIframe: src,
-                      rawLabel: label,
-                    }),
-                    url_iframe: src,
-                    statut: 'actif',
-                    detail: 'Madara host redirect',
-                  });
-                }
-              });
-            } catch {
-              // Fallback silencieux
-            }
-          }),
+        const mytvTaggedHosts = candidateHosts.filter((h) =>
+          isMyTvPlayer({ rawLabel: h.label, urlIframe: h.url }),
         );
+        const prioritizedHosts =
+          options?.onlyMyTv && mytvTaggedHosts.length > 0
+            ? mytvTaggedHosts
+            : [
+                ...mytvTaggedHosts,
+                ...candidateHosts.filter((h) => !isMyTvPlayer({ rawLabel: h.label, urlIframe: h.url })),
+              ];
+        const hostsToFetch = prioritizedHosts.slice(0, options?.onlyMyTv ? 8 : 16);
+        const movieOriginHost = new URL(movieUrl).host;
+        const subHostBatchSize = options?.onlyMyTv ? 1 : 2;
+
+        for (let hBase = 0; hBase < hostsToFetch.length; hBase += subHostBatchSize) {
+          if (options?.onlyMyTv && hasMyTvAlready()) {
+            break;
+          }
+          const hBatch = hostsToFetch.slice(hBase, hBase + subHostBatchSize);
+          await Promise.all(
+            hBatch.map(async ({ url: hostUrl, label }, offset) => {
+              const idx = hBase + offset;
+              try {
+                const safeHostUrl = validatePublicHttpUrl(hostUrl, movieOriginHost);
+                if (safeHostUrl === movieUrl) return;
+                const hResp = await fetch(safeHostUrl, {
+                  headers: this.buildHeaders(movieUrl),
+                  signal: AbortSignal.timeout(12000),
+                });
+                if (!hResp.ok) return;
+                const hHtml = await hResp.text();
+                const hSources = extractMadaraChapterSources(hHtml);
+                for (const srcItem of hSources) {
+                  if (!lecteursMap.has(srcItem.iframeUrl)) {
+                    const playerInfo = normalizePlayerInfo({
+                      rawServerLabel: srcItem.serverLabel,
+                      rawItemLabel: srcItem.itemLabel || label,
+                      urlIframe: srcItem.iframeUrl,
+                      fallbackLang: episodeLang,
+                    });
+                    lecteursMap.set(srcItem.iframeUrl, {
+                      nom_serveur: playerInfo.nom_serveur,
+                      fournisseur: playerInfo.fournisseur,
+                      langue: playerInfo.langue,
+                      qualite: inferQualityFromLabels({
+                        nomServeur: playerInfo.nom_serveur,
+                        fournisseur: playerInfo.fournisseur,
+                        urlIframe: srcItem.iframeUrl,
+                        rawLabel: srcItem.itemLabel || label,
+                      }),
+                      url_iframe: srcItem.iframeUrl,
+                      statut: 'actif',
+                      detail: 'Madara host redirect',
+                    });
+                  }
+                }
+                if (hSources.length === 0) {
+                  const $h = cheerio.load(hHtml);
+                  $h('iframe').each((_, el) => {
+                    const rawSrc = (
+                      $h(el).attr('src') ||
+                      $h(el).attr('data-src') ||
+                      $h(el).attr('data-lazy-src') ||
+                      $h(el).attr('data-litespeed-src') ||
+                      ''
+                    ).trim();
+                    if (!rawSrc || rawSrc.startsWith('about:')) return;
+                    const src = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
+                    if (
+                      src.startsWith('http') &&
+                      !isIgnoredIframeUrl(src) &&
+                      !isContainerIframeUrl(src) &&
+                      !lecteursMap.has(src)
+                    ) {
+                      const playerInfo = normalizePlayerInfo({
+                        rawServerLabel: `Serveur ${idx + 1}`,
+                        rawItemLabel: label || undefined,
+                        urlIframe: src,
+                        fallbackLang: episodeLang,
+                      });
+                      lecteursMap.set(src, {
+                        nom_serveur: playerInfo.nom_serveur,
+                        fournisseur: playerInfo.fournisseur,
+                        langue: playerInfo.langue,
+                        qualite: inferQualityFromLabels({
+                          nomServeur: playerInfo.nom_serveur,
+                          fournisseur: playerInfo.fournisseur,
+                          urlIframe: src,
+                          rawLabel: label,
+                        }),
+                        url_iframe: src,
+                        statut: 'actif',
+                        detail: 'Madara host redirect',
+                      });
+                    }
+                  });
+                }
+              } catch {
+                // Fallback silencieux
+              }
+            }),
+          );
+        }
       }
     }
 
@@ -2410,10 +2481,10 @@ export class RobotOrchestrator {
     if (httpCandidate && (!httpCandidate.needsBrowserFallback || !preferPlaywright || !hasChromium)) {
       extracted = httpCandidate;
     } else if (preferPlaywright && hasChromium) {
-      if (process.env.RENDER && process.memoryUsage().rss > 245 * 1024 * 1024) {
+      if (isRenderMemoryTightForChromium(true)) {
         this.db.checkpointWal();
         await sleep(150);
-        if (process.memoryUsage().rss > 245 * 1024 * 1024) {
+        if (isRenderMemoryTightForChromium(true)) {
           throw new Error(
             'Mémoire Render limitée (512 Mo) : basculez le moteur sur « HTTP / API Rapide » pour éviter un arrêt 502.',
           );
@@ -2537,10 +2608,11 @@ export class RobotOrchestrator {
     const totalEntries = summary.totalDiscovered;
     const usePlaywright =
       options.engineMode === 'playwright' && Boolean(detectChromiumExecutable());
-    const workerCount = normalizeWorkerConcurrency(
+    const requestedWorkers = normalizeWorkerConcurrency(
       options.concurrency ?? this.db.getAutopilotConfig().concurrency,
       'http',
     );
+    const workerCount = process.env.RENDER ? Math.min(requestedWorkers, 4) : requestedWorkers;
     const runPreflight = options.autoPreflight !== false;
 
     this.activeRobot = 'extractor';
@@ -2592,8 +2664,8 @@ export class RobotOrchestrator {
     let fallbackContext: BrowserContext | null = null;
     let fallbackUses = 0;
     let playwrightQueue: Promise<void> = Promise.resolve();
-    const MAX_BROWSER_USES = process.env.RENDER ? 15 : 40;
-    const RSS_PRESSURE_BYTES = 360 * 1024 * 1024;
+    const MAX_BROWSER_USES = process.env.RENDER ? 4 : 40;
+    const RSS_PRESSURE_BYTES = 195 * 1024 * 1024;
 
     const closeFallbackBrowser = async (): Promise<void> => {
       const ctx = fallbackContext;
@@ -2614,10 +2686,10 @@ export class RobotOrchestrator {
           await closeFallbackBrowser();
         }
         if (!fallbackBrowser || !fallbackContext) {
-          if (process.env.RENDER && process.memoryUsage().rss > 235 * 1024 * 1024) {
+          if (isRenderMemoryTightForChromium(true)) {
             this.db.checkpointWal();
             await sleep(150);
-            if (process.memoryUsage().rss > 245 * 1024 * 1024) {
+            if (isRenderMemoryTightForChromium(true)) {
               throw new Error(
                 'Mémoire Render saturée pour Chromium (512 Mo max) : passage recommandé en « HTTP / API Rapide ».',
               );
@@ -2635,8 +2707,7 @@ export class RobotOrchestrator {
             options.verifyDeadLinks,
           );
           fallbackUses += 1;
-          const rss = process.memoryUsage().rss;
-          if (fallbackUses >= MAX_BROWSER_USES || (process.env.RENDER && rss > RSS_PRESSURE_BYTES)) {
+          if (fallbackUses >= MAX_BROWSER_USES || isRenderMemoryTightForChromium(false)) {
             await closeFallbackBrowser();
           }
           return res;
@@ -3591,9 +3662,10 @@ export class RobotOrchestrator {
     const engineMode = options.engineMode || autoCfg.engine_mode || 'playwright';
     const usePlaywright = engineMode === 'playwright' && Boolean(detectChromiumExecutable());
     const maxMode = options.useMaxWorkers !== false && (autoCfg.mytv_focus_mode || options.concurrency === undefined);
-    const workerCount = maxMode
+    const rawWorkerCount = maxMode
       ? normalizeWorkerConcurrency(8, 'http')
       : normalizeWorkerConcurrency(options.concurrency ?? autoCfg.concurrency, 'http');
+    const workerCount = process.env.RENDER ? Math.min(rawWorkerCount, 4) : rawWorkerCount;
     const delayMinSec = Number.isFinite(options.delayMinSec)
       ? Math.max(0, Number(options.delayMinSec))
       : maxMode
@@ -3612,8 +3684,7 @@ export class RobotOrchestrator {
     let fallbackContext: BrowserContext | null = null;
     let fallbackUses = 0;
     let playwrightQueue: Promise<void> = Promise.resolve();
-    const MAX_BROWSER_USES = process.env.RENDER ? 15 : 40;
-    const RSS_PRESSURE_BYTES = 360 * 1024 * 1024;
+    const MAX_BROWSER_USES = process.env.RENDER ? 4 : 40;
 
     const closeFallbackBrowser = async (): Promise<void> => {
       const ctx = fallbackContext;
@@ -3634,10 +3705,10 @@ export class RobotOrchestrator {
           await closeFallbackBrowser();
         }
         if (!fallbackBrowser || !fallbackContext) {
-          if (process.env.RENDER && process.memoryUsage().rss > 235 * 1024 * 1024) {
+          if (isRenderMemoryTightForChromium(true)) {
             this.db.checkpointWal();
             await sleep(150);
-            if (process.memoryUsage().rss > 245 * 1024 * 1024) {
+            if (isRenderMemoryTightForChromium(true)) {
               throw new Error(
                 'Mémoire Render saturée pour Chromium : passage recommandé en « HTTP / API Rapide ».',
               );
@@ -3655,8 +3726,7 @@ export class RobotOrchestrator {
             false,
           );
           fallbackUses += 1;
-          const rss = process.memoryUsage().rss;
-          if (fallbackUses >= MAX_BROWSER_USES || (process.env.RENDER && rss > RSS_PRESSURE_BYTES)) {
+          if (fallbackUses >= MAX_BROWSER_USES || isRenderMemoryTightForChromium(false)) {
             await closeFallbackBrowser();
           }
           return res;
@@ -3677,7 +3747,7 @@ export class RobotOrchestrator {
       let httpCandidate: Awaited<ReturnType<RobotOrchestrator['extractMovieViaHttp']>> | null = null;
       let httpError: Error | null = null;
       try {
-        httpCandidate = await this.extractMovieViaHttp(movieUrl, false);
+        httpCandidate = await this.extractMovieViaHttp(movieUrl, false, { onlyMyTv: true });
       } catch (err) {
         httpError = err instanceof Error ? err : new Error('Échec HTTP');
       }
@@ -3791,7 +3861,7 @@ export class RobotOrchestrator {
       );
 
       let lastId = 0;
-      const DB_PAGE_SIZE = 300;
+      const DB_PAGE_SIZE = process.env.RENDER ? 100 : 300;
       let processedCount = 0;
       let consecutiveBlocks = 0;
 
@@ -3965,7 +4035,8 @@ export class RobotOrchestrator {
       return;
     }
 
-    const initialDelayMs = cfg.last_run_at ? Math.max(60_000, cfg.interval_minutes * 60_000) : 5000;
+    const startupDelay = process.env.RENDER ? 15_000 : 5000;
+    const initialDelayMs = cfg.last_run_at ? Math.max(60_000, cfg.interval_minutes * 60_000) : startupDelay;
     const nextRunIso = new Date(Date.now() + initialDelayMs).toISOString();
     this.db.updateAutopilotConfig({ next_run_at: nextRunIso });
 

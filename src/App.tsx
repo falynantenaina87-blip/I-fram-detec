@@ -291,12 +291,12 @@ export default function App() {
   // Polling temps réel léger pendant exécution (évite de re-télécharger tout le catalogue chaque seconde)
   const prevRunningRef = useRef(false);
   useEffect(() => {
-    const active =
+    const robotBusy =
       robotStatus.status === 'running' ||
       robotStatus.status === 'paused' ||
       robotStatus.autopilot.runningCycle ||
-      Boolean(robotStatus.hydrating) ||
       supabaseSyncing;
+    const active = robotBusy || Boolean(robotStatus.hydrating);
     if (!active) {
       if (prevRunningRef.current) {
         prevRunningRef.current = false;
@@ -308,14 +308,16 @@ export default function App() {
       return;
     }
     prevRunningRef.current = true;
+    const onlyHydrating = Boolean(robotStatus.hydrating) && !robotBusy;
+    const pollIntervalMs = onlyHydrating ? 3000 : 1500;
     const timer = window.setInterval(() => {
       void fetchConfigAndRobotStatus();
-      if (activeTab === 'catalog') {
+      if (activeTab === 'catalog' && !onlyHydrating) {
         void fetchCatalog();
       } else {
         void fetchStatsOnly();
       }
-    }, 1500);
+    }, pollIntervalMs);
     return () => window.clearInterval(timer);
   }, [
     robotStatus.status,

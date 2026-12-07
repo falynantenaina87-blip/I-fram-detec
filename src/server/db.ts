@@ -147,6 +147,7 @@ export class MovieStorage {
   private syncActive = false;
   private syncCurrent = 0;
   private syncTotal = 0;
+  private statsCache: { value: CatalogStats; expiresAt: number } | null = null;
 
   constructor(dbFilePath?: string) {
     const resolvedPath = dbFilePath || path.resolve(process.cwd(), 'movies_database.db');
@@ -156,7 +157,8 @@ export class MovieStorage {
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA wal_autocheckpoint = 500;');
-    this.db.exec('PRAGMA cache_size = -8000;');
+    this.db.exec(process.env.RENDER ? 'PRAGMA cache_size = -6000;' : 'PRAGMA cache_size = -8000;');
+    this.db.exec('PRAGMA temp_store = MEMORY;');
 
     const rawUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
     const rawKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -503,6 +505,7 @@ export class MovieStorage {
       this.db.exec('ROLLBACK');
       throw err;
     }
+    this.statsCache = null;
 
     return {
       localReactivated: matched.length,
@@ -654,6 +657,7 @@ export class MovieStorage {
          WHERE NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = films.id) ${demoCond}`,
       )
       .run();
+    this.statsCache = null;
     return Number(res.changes || 0);
   }
 
@@ -729,8 +733,9 @@ export class MovieStorage {
         cle_tri = excluded.cle_tri,
         tmdb_id = COALESCE(excluded.tmdb_id, films.tmdb_id),
         lastmod = COALESCE(excluded.lastmod, films.lastmod)
+      RETURNING id
     `);
-    stmt.run(
+    const row = stmt.get(
       media_type,
       titre,
       titre_serie,
@@ -744,11 +749,8 @@ export class MovieStorage {
       urlSource,
       lastmod,
       now,
-    );
-
-    const row = this.db
-      .prepare('SELECT id FROM films WHERE url_source = ?')
-      .get(urlSource) as { id: number };
+    ) as { id: number };
+    this.statsCache = null;
     return Number(row.id);
   }
 
@@ -841,6 +843,7 @@ export class MovieStorage {
       this.db.exec('ROLLBACK');
       throw err;
     }
+    this.statsCache = null;
     return count;
   }
 
@@ -849,6 +852,7 @@ export class MovieStorage {
     this.db
       .prepare('UPDATE lecteurs SET statut = ?, date_verification = ? WHERE id = ?')
       .run(statut, now, lecteurId);
+    this.statsCache = null;
   }
 
   updateLecteurQuality(lecteurId: number, qualite: VideoQuality): void {
@@ -857,6 +861,7 @@ export class MovieStorage {
     this.db
       .prepare('UPDATE lecteurs SET qualite = ?, date_verification = ? WHERE id = ?')
       .run(normalized, now, lecteurId);
+    this.statsCache = null;
   }
 
   updateLecteurStatusAndQuality(
@@ -875,6 +880,7 @@ export class MovieStorage {
         .prepare('UPDATE lecteurs SET statut = ?, date_verification = ? WHERE id = ?')
         .run(statut, now, lecteurId);
     }
+    this.statsCache = null;
   }
 
   private supabaseHeaders(prefer?: string): Record<string, string> {
@@ -1059,13 +1065,21 @@ export class MovieStorage {
     if (!this.supabaseUrl || !this.supabaseKey) {
       return { hydrated: false, films: 0, lecteurs: 0 };
     }
-    const pageSize = 1000;
-    const maxPages = 2000; // jusqu'à 2 000 000 lignes sans accumulation en RAM
+    const isRender = Boolean(process.env.RENDER);
+    const pageSize = isRender ? 400 : 1000;
+    const maxPages = 5000; // jusqu'à 2 000 000+ lignes sans accumulation en RAM
     const now = this.nowIso();
-    const yieldToEventLoop = (): Promise<void> =>
-      new Promise((resolve) => {
-        setImmediate(resolve);
-      });
+    const yieldBetweenPages = async (pageIndex: number): Promise<void> => {
+      if (isRender) {
+        await new Promise((resolve) => setTimeout(resolve, 12));
+        if ((pageIndex + 1) % 15 === 0) {
+          const gcFn = (globalThis as { gc?: () => void }).gc;
+          if (typeof gcFn === 'function') gcFn();
+        }
+      } else {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
 
     this.hydrationActive = true;
     this.hydrationPhase = 'films';
@@ -1077,22 +1091,38 @@ export class MovieStorage {
       const [filmsCountResp, lectCountResp] = await Promise.all([
         fetch(`${this.supabaseUrl}/rest/v1/films?select=id&limit=1`, {
           headers: { ...this.supabaseHeaders(), Prefer: 'count=exact', Range: '0-0' },
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(10000),
         }).catch(() => null),
         fetch(`${this.supabaseUrl}/rest/v1/lecteurs?select=id&limit=1`, {
           headers: { ...this.supabaseHeaders(), Prefer: 'count=exact', Range: '0-0' },
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(10000),
         }).catch(() => null),
       ]);
       const estFilms = filmsCountResp?.ok ? this.parseExactCount(filmsCountResp) : 0;
       const estLecteurs = lectCountResp?.ok ? this.parseExactCount(lectCountResp) : 0;
+      await Promise.all([
+        filmsCountResp?.body?.cancel().catch(() => undefined),
+        lectCountResp?.body?.cancel().catch(() => undefined),
+      ]);
       const initialTotal = estFilms + estLecteurs;
       if (initialTotal > 0) {
         this.hydrationTotal = initialTotal;
         this.hydrationTracker.setTotal(initialTotal);
       }
 
-      const remoteToLocalFilmId = new Map<number, number>();
+      this.db.exec(`
+        DROP TABLE IF EXISTS temp._hydrate_film_map;
+        CREATE TEMP TABLE _hydrate_film_map (
+          remote_id INTEGER PRIMARY KEY,
+          local_id INTEGER NOT NULL
+        );
+      `);
+      const insertRemoteMapStmt = this.db.prepare(
+        'INSERT OR REPLACE INTO temp._hydrate_film_map (remote_id, local_id) VALUES (?, ?)',
+      );
+      const selectRemoteMapStmt = this.db.prepare(
+        'SELECT local_id FROM temp._hydrate_film_map WHERE remote_id = ?',
+      );
       let hydratedFilms = 0;
       let savedLecteurs = 0;
 
@@ -1114,10 +1144,10 @@ export class MovieStorage {
           cle_tri = excluded.cle_tri,
           tmdb_id = COALESCE(excluded.tmdb_id, films.tmdb_id),
           lastmod = COALESCE(excluded.lastmod, films.lastmod)
+        RETURNING id
       `);
-      const selectLocalFilmIdStmt = this.db.prepare('SELECT id FROM films WHERE url_source = ?');
 
-      const fetchSupabasePageWithRetry = async (url: string): Promise<Response> => {
+      const fetchSupabaseJsonPage = async <T>(url: string): Promise<T[]> => {
         const backoffMs = [400, 1200, 2500];
         let lastErr: unknown = null;
         for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
@@ -1126,7 +1156,11 @@ export class MovieStorage {
               headers: this.supabaseHeaders(),
               signal: AbortSignal.timeout(25000),
             });
-            if (resp.ok) return resp;
+            if (resp.ok) {
+              const data = (await resp.json().catch(() => [])) as T[];
+              return Array.isArray(data) ? data : [];
+            }
+            await resp.body?.cancel().catch(() => undefined);
             lastErr = new Error(`HTTP ${resp.status}`);
           } catch (err) {
             lastErr = err;
@@ -1142,8 +1176,7 @@ export class MovieStorage {
       for (let page = 0; page < maxPages; page += 1) {
         const filterPart = lastFilmRemoteId > 0 ? `id=gt.${lastFilmRemoteId}&` : '';
         const filmsFetchUrl = `${this.supabaseUrl}/rest/v1/films?${filterPart}select=id,media_type,titre,titre_serie,saison,episode,code_episode,annee,slug,cle_tri,tmdb_id,url_source,lastmod,date_ajout&order=id.asc&limit=${pageSize}`;
-        const resp = await fetchSupabasePageWithRetry(filmsFetchUrl);
-        const batch = (await resp.json().catch(() => [])) as Array<{
+        const batch = await fetchSupabaseJsonPage<{
           id: number;
           media_type?: MediaType;
           titre: string;
@@ -1158,8 +1191,8 @@ export class MovieStorage {
           url_source: string;
           lastmod: string | null;
           date_ajout?: string | null;
-        }>;
-        if (!Array.isArray(batch) || batch.length === 0) {
+        }>(filmsFetchUrl);
+        if (batch.length === 0) {
           break;
         }
 
@@ -1197,7 +1230,7 @@ export class MovieStorage {
               cle_tri = f.cle_tri || computed.cle_tri;
             }
 
-            filmUpsertStmt.run(
+            const row = filmUpsertStmt.get(
               media_type,
               titre,
               titre_serie,
@@ -1211,10 +1244,9 @@ export class MovieStorage {
               f.url_source,
               f.lastmod,
               f.date_ajout || now,
-            );
-            const row = selectLocalFilmIdStmt.get(f.url_source) as { id: number } | undefined;
+            ) as { id: number } | undefined;
             if (row) {
-              remoteToLocalFilmId.set(f.id, Number(row.id));
+              insertRemoteMapStmt.run(f.id, Number(row.id));
             }
             hydratedFilms += 1;
           }
@@ -1228,12 +1260,16 @@ export class MovieStorage {
         this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
         this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
+        if ((page + 1) % 15 === 0) {
+          this.checkpointWal();
+        }
+
         const tailFilm = batch[batch.length - 1];
         if (batch.length < pageSize || typeof tailFilm?.id !== 'number') {
           break;
         }
         lastFilmRemoteId = tailFilm.id;
-        await yieldToEventLoop();
+        await yieldBetweenPages(page);
       }
 
       this.checkpointWal();
@@ -1255,44 +1291,45 @@ export class MovieStorage {
 
       let includeQualiteSelect = await this.detectSupabaseQualiteSupport();
       let lastLecteurRemoteId = 0;
+      type RemoteLecteurRow = {
+        id?: number;
+        film_id: number;
+        nom_serveur: string;
+        fournisseur?: string | null;
+        langue: string | null;
+        qualite?: string | null;
+        url_iframe: string;
+        statut: 'actif' | 'mort';
+        date_verification?: string | null;
+      };
       for (let page = 0; page < maxPages; page += 1) {
         const filterPart = lastLecteurRemoteId > 0 ? `id=gt.${lastLecteurRemoteId}&` : '';
         const selectCols = includeQualiteSelect
           ? 'id,film_id,nom_serveur,fournisseur,langue,qualite,url_iframe,statut,date_verification'
           : 'id,film_id,nom_serveur,fournisseur,langue,url_iframe,statut,date_verification';
         const lectFetchUrl = `${this.supabaseUrl}/rest/v1/lecteurs?${filterPart}select=${selectCols}&order=id.asc&limit=${pageSize}`;
-        let resp: Response;
+        let batch: RemoteLecteurRow[];
         try {
-          resp = await fetchSupabasePageWithRetry(lectFetchUrl);
+          batch = await fetchSupabaseJsonPage<RemoteLecteurRow>(lectFetchUrl);
         } catch (err) {
           if (includeQualiteSelect && err instanceof Error && err.message.includes('HTTP 400')) {
             includeQualiteSelect = false;
             this.supabaseSupportsQualite = false;
             const fallbackUrl = `${this.supabaseUrl}/rest/v1/lecteurs?${filterPart}select=id,film_id,nom_serveur,fournisseur,langue,url_iframe,statut,date_verification&order=id.asc&limit=${pageSize}`;
-            resp = await fetchSupabasePageWithRetry(fallbackUrl);
+            batch = await fetchSupabaseJsonPage<RemoteLecteurRow>(fallbackUrl);
           } else {
             throw err;
           }
         }
-        const batch = (await resp.json().catch(() => [])) as Array<{
-          id?: number;
-          film_id: number;
-          nom_serveur: string;
-          fournisseur?: string | null;
-          langue: string | null;
-          qualite?: string | null;
-          url_iframe: string;
-          statut: 'actif' | 'mort';
-          date_verification?: string | null;
-        }>;
-        if (!Array.isArray(batch) || batch.length === 0) {
+        if (batch.length === 0) {
           break;
         }
 
         this.db.exec('BEGIN');
         try {
           for (const l of batch) {
-            const localFilmId = remoteToLocalFilmId.get(l.film_id);
+            const mapRow = selectRemoteMapStmt.get(l.film_id) as { local_id: number } | undefined;
+            const localFilmId = mapRow ? Number(mapRow.local_id) : 0;
             const cleanUrl = (l.url_iframe || '').trim();
             if (!localFilmId || !cleanUrl) continue;
 
@@ -1351,16 +1388,19 @@ export class MovieStorage {
         this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
         this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
+        if ((page + 1) % 15 === 0) {
+          this.checkpointWal();
+        }
+
         const tailLecteur = batch[batch.length - 1];
         if (batch.length < pageSize || typeof tailLecteur?.id !== 'number') {
           break;
         }
         lastLecteurRemoteId = tailLecteur.id;
-        await yieldToEventLoop();
+        await yieldBetweenPages(page);
       }
 
-      // Libérer immédiatement la map films (peut contenir 100k+ entrées) avant la phase sitemap
-      remoteToLocalFilmId.clear();
+      this.db.exec('DROP TABLE IF EXISTS temp._hydrate_film_map;');
       this.checkpointWal();
       this.hydrationPhase = 'sitemap';
       // Restauration optionnelle du cache sitemap depuis Supabase en streaming pur (0 rétention V8)
@@ -1368,13 +1408,16 @@ export class MovieStorage {
         const [metaResp, smCountResp] = await Promise.all([
           fetch(
             `${this.supabaseUrl}/rest/v1/sitemap_meta?id=eq.1&select=sub_sitemaps_count,last_discovered_at&limit=1`,
-            { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
+            { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(10000) },
           ).catch(() => null),
           fetch(`${this.supabaseUrl}/rest/v1/sitemap_entries?select=url&limit=1`, {
             headers: { ...this.supabaseHeaders(), Prefer: 'count=exact', Range: '0-0' },
-            signal: AbortSignal.timeout(15000),
+            signal: AbortSignal.timeout(10000),
           }).catch(() => null),
         ]);
+
+        const remoteSitemapCount = smCountResp?.ok ? this.parseExactCount(smCountResp) : 0;
+        await smCountResp?.body?.cancel().catch(() => undefined);
 
         if (metaResp?.ok) {
           const metaRows = (await metaResp.json().catch(() => [])) as Array<{
@@ -1382,7 +1425,6 @@ export class MovieStorage {
             last_discovered_at?: string | null;
           }>;
           const meta = metaRows[0];
-          const remoteSitemapCount = smCountResp?.ok ? this.parseExactCount(smCountResp) : 0;
           const localSummary = this.getDiscoveredSitemapSummary();
           const alreadyFreshLocally =
             Boolean(meta) &&
@@ -1407,19 +1449,15 @@ export class MovieStorage {
             let lastSitemapUrl: string | null = null;
             for (let page = 0; page < maxPages; page += 1) {
               const filterPart = lastSitemapUrl ? `url=gt.${encodeURIComponent(lastSitemapUrl)}&` : '';
-              let smResp: Response | null = null;
+              let smBatch: Array<{ url: string; lastmod: string | null }>;
               try {
-                smResp = await fetchSupabasePageWithRetry(
+                smBatch = await fetchSupabaseJsonPage<{ url: string; lastmod: string | null }>(
                   `${this.supabaseUrl}/rest/v1/sitemap_entries?${filterPart}select=url,lastmod&order=url.asc&limit=${pageSize}`,
                 );
               } catch {
                 break;
               }
-              const smBatch = (await smResp.json().catch(() => [])) as Array<{
-                url: string;
-                lastmod: string | null;
-              }>;
-              if (!Array.isArray(smBatch) || smBatch.length === 0) break;
+              if (smBatch.length === 0) break;
 
               if (page === 0) {
                 this.db.exec('DELETE FROM sitemap_entries;');
@@ -1441,10 +1479,14 @@ export class MovieStorage {
               this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
               this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
+              if ((page + 1) % 15 === 0) {
+                this.checkpointWal();
+              }
+
               const tailSm = smBatch[smBatch.length - 1];
               if (smBatch.length < pageSize || !tailSm?.url) break;
               lastSitemapUrl = tailSm.url;
-              await yieldToEventLoop();
+              await yieldBetweenPages(page);
             }
 
             if (restoredSitemaps > 0 && meta) {
@@ -1460,6 +1502,8 @@ export class MovieStorage {
             }
             this.checkpointWal();
           }
+        } else {
+          await metaResp?.body?.cancel().catch(() => undefined);
         }
       } catch {
         // Optionnel : ne bloque jamais l'hydratation films/lecteurs si sitemap_entries n'est pas encore créé
@@ -1474,6 +1518,12 @@ export class MovieStorage {
         error: err instanceof Error ? err.message : 'Erreur hydratation Supabase',
       };
     } finally {
+      try {
+        this.db.exec('DROP TABLE IF EXISTS temp._hydrate_film_map;');
+      } catch {
+        // Ignorer
+      }
+      this.statsCache = null;
       this.hydrationTracker.finish();
       this.hydrationActive = false;
       this.hydrationPhase = 'idle';
@@ -1840,6 +1890,9 @@ export class MovieStorage {
           lastResp = resp;
           const retryable = resp.status === 408 || resp.status === 429 || resp.status >= 500;
           if (!retryable) return resp;
+          if (attempt < backoffMs.length) {
+            await resp.body?.cancel().catch(() => undefined);
+          }
         } catch (err) {
           lastErr = err;
         }
@@ -2217,6 +2270,7 @@ export class MovieStorage {
       let lastId = 0;
       const chunkSize = 100;
 
+      let chunkIndex = 0;
       while (true) {
         const batch = this.db
           .prepare(
@@ -2284,6 +2338,16 @@ export class MovieStorage {
 
         if (batch.length < chunkSize) {
           break;
+        }
+        chunkIndex += 1;
+        if (process.env.RENDER) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          if (chunkIndex % 10 === 0) {
+            const gcFn = (globalThis as { gc?: () => void }).gc;
+            if (typeof gcFn === 'function') gcFn();
+          }
+        } else {
+          await new Promise((resolve) => setImmediate(resolve));
         }
       }
 
@@ -2422,6 +2486,7 @@ export class MovieStorage {
       }
     }
 
+    this.statsCache = null;
     this.checkpointWal();
     return {
       localLecteursDeleted,
@@ -2432,67 +2497,82 @@ export class MovieStorage {
   }
 
   getStats(): CatalogStats {
-    const filmsRow = this.db.prepare('SELECT COUNT(*) AS c FROM films').get() as { c: number };
-    const cinemaRow = this.db
-      .prepare("SELECT COUNT(*) AS c FROM films WHERE media_type = 'film'")
-      .get() as { c: number };
-    const seriesRow = this.db
-      .prepare("SELECT COUNT(*) AS c FROM films WHERE media_type = 'serie'")
-      .get() as { c: number };
-    const animeRow = this.db
-      .prepare("SELECT COUNT(*) AS c FROM films WHERE media_type = 'anime'")
-      .get() as { c: number };
+    const nowMs = Date.now();
+    if (this.statsCache && nowMs < this.statsCache.expiresAt) {
+      return this.statsCache.value;
+    }
 
-    const lectRow = this.db.prepare('SELECT COUNT(*) AS c FROM lecteurs').get() as { c: number };
-    const actRow = this.db
-      .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif'")
-      .get() as { c: number };
-    const deadRow = this.db
-      .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'mort'")
-      .get() as { c: number };
-    const qualKnownRow = this.db
+    const filmsAgg = this.db
       .prepare(
-        "SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND COALESCE(qualite, 'Inconnue') NOT IN ('Inconnue', 'HD', 'SD')",
+        `SELECT
+           COUNT(*) AS total_films,
+           SUM(CASE WHEN media_type = 'film' THEN 1 ELSE 0 END) AS total_films_cinema,
+           SUM(CASE WHEN media_type = 'serie' THEN 1 ELSE 0 END) AS total_series_episodes,
+           SUM(CASE WHEN media_type = 'anime' THEN 1 ELSE 0 END) AS total_animes_episodes
+         FROM films`,
       )
-      .get() as { c: number };
-    const qualHdRow = this.db
-      .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND qualite IN ('4K', '1080p', '720p')")
-      .get() as { c: number };
-    const myTvActifsRow = this.db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM lecteurs l WHERE l.statut = 'actif' AND ${this.myTvSqlWhereClause('l')}`,
-      )
-      .get() as { c: number };
-    const myTvMortsRow = this.db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM lecteurs l WHERE l.statut = 'mort' AND ${this.myTvSqlWhereClause('l')}`,
-      )
-      .get() as { c: number };
-    const animesWithMyTvRow = this.db
-      .prepare(
-        `SELECT COUNT(*) AS c FROM films f
-         WHERE f.media_type = 'anime'
-           AND EXISTS (
-             SELECT 1 FROM lecteurs l
-             WHERE l.film_id = f.id AND l.statut = 'actif' AND ${this.myTvSqlWhereClause('l')}
-           )`,
-      )
-      .get() as { c: number };
-
-    return {
-      total_films: Number(filmsRow.c),
-      total_films_cinema: Number(cinemaRow.c),
-      total_series_episodes: Number(seriesRow.c),
-      total_animes_episodes: Number(animeRow.c),
-      total_lecteurs: Number(lectRow.c),
-      lecteurs_actifs: Number(actRow.c),
-      lecteurs_morts: Number(deadRow.c),
-      lecteurs_qualite_connue: Number(qualKnownRow.c),
-      lecteurs_hd_ou_plus: Number(qualHdRow.c),
-      mytv_actifs: Number(myTvActifsRow.c),
-      mytv_morts: Number(myTvMortsRow.c),
-      animes_avec_mytv: Number(animesWithMyTvRow.c),
+      .get() as {
+      total_films: number;
+      total_films_cinema: number | null;
+      total_series_episodes: number | null;
+      total_animes_episodes: number | null;
     };
+
+    const myTvCond = this.myTvSqlWhereClause('l');
+    const lectAgg = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_lecteurs,
+           SUM(CASE WHEN l.statut = 'actif' THEN 1 ELSE 0 END) AS lecteurs_actifs,
+           SUM(CASE WHEN l.statut = 'mort' THEN 1 ELSE 0 END) AS lecteurs_morts,
+           SUM(CASE WHEN l.statut = 'actif' AND COALESCE(l.qualite, 'Inconnue') NOT IN ('Inconnue', 'HD', 'SD') THEN 1 ELSE 0 END) AS lecteurs_qualite_connue,
+           SUM(CASE WHEN l.statut = 'actif' AND l.qualite IN ('4K', '1080p', '720p') THEN 1 ELSE 0 END) AS lecteurs_hd_ou_plus,
+           SUM(CASE WHEN l.statut = 'actif' AND ${myTvCond} THEN 1 ELSE 0 END) AS mytv_actifs,
+           SUM(CASE WHEN l.statut = 'mort' AND ${myTvCond} THEN 1 ELSE 0 END) AS mytv_morts
+         FROM lecteurs l`,
+      )
+      .get() as {
+      total_lecteurs: number;
+      lecteurs_actifs: number | null;
+      lecteurs_morts: number | null;
+      lecteurs_qualite_connue: number | null;
+      lecteurs_hd_ou_plus: number | null;
+      mytv_actifs: number | null;
+      mytv_morts: number | null;
+    };
+
+    const animesWithMyTvRow =
+      Number(lectAgg.mytv_actifs || 0) > 0 && Number(filmsAgg.total_animes_episodes || 0) > 0
+        ? (this.db
+            .prepare(
+              `SELECT COUNT(*) AS c FROM films f
+               WHERE f.media_type = 'anime'
+                 AND EXISTS (
+                   SELECT 1 FROM lecteurs l
+                   WHERE l.film_id = f.id AND l.statut = 'actif' AND ${myTvCond}
+                 )`,
+            )
+            .get() as { c: number })
+        : { c: 0 };
+
+    const result: CatalogStats = {
+      total_films: Number(filmsAgg.total_films || 0),
+      total_films_cinema: Number(filmsAgg.total_films_cinema || 0),
+      total_series_episodes: Number(filmsAgg.total_series_episodes || 0),
+      total_animes_episodes: Number(filmsAgg.total_animes_episodes || 0),
+      total_lecteurs: Number(lectAgg.total_lecteurs || 0),
+      lecteurs_actifs: Number(lectAgg.lecteurs_actifs || 0),
+      lecteurs_morts: Number(lectAgg.lecteurs_morts || 0),
+      lecteurs_qualite_connue: Number(lectAgg.lecteurs_qualite_connue || 0),
+      lecteurs_hd_ou_plus: Number(lectAgg.lecteurs_hd_ou_plus || 0),
+      mytv_actifs: Number(lectAgg.mytv_actifs || 0),
+      mytv_morts: Number(lectAgg.mytv_morts || 0),
+      animes_avec_mytv: Number(animesWithMyTvRow.c || 0),
+    };
+
+    const ttlMs = this.hydrationActive || this.syncActive ? 5000 : 1200;
+    this.statsCache = { value: result, expiresAt: nowMs + ttlMs };
+    return result;
   }
 
   countExistingAnimes(onlyMissingMyTv = false): number {
@@ -3105,6 +3185,7 @@ export class MovieStorage {
 
   clearAll(): void {
     this.db.exec('DELETE FROM lecteurs; DELETE FROM films;');
+    this.statsCache = null;
   }
 
   seedDemoDataIfEmpty(): void {

@@ -1005,3 +1005,125 @@ test('hydrateFromSupabase skips re-downloading sitemap_entries when local meta a
   }
 });
 
+test('getStats invalidates cache immediately on local mutations and hydrateFromSupabase conflict updates', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-stats-cache-'));
+  const dbPath = path.join(dir, 'stats-cache.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  try {
+    const storage = new MovieStorage(dbPath);
+    const initialStats = storage.getStats();
+    assert.equal(initialStats.total_films, 7);
+
+    const existingId = storage.upsertFilm(
+      'Horizons Parallèles (2024)',
+      '845210',
+      'https://catalog.example.test/film/horizons-paralleles/',
+      '2026-12-07T00:00:00Z',
+    );
+    assert.ok(existingId > 0);
+    assert.equal(storage.getStats().total_films, 7);
+
+    const newFilmId = storage.upsertFilm(
+      'Nouveau Film Cache Test (2025)',
+      '999001',
+      'https://source.example.test/film/cache-test/',
+      '2026-12-07T00:00:00Z',
+    );
+    assert.ok(newFilmId > 0);
+    assert.equal(storage.getStats().total_films, 8);
+
+    storage.saveLecteurs(newFilmId, [
+      {
+        nom_serveur: 'LECTEUR myTV · VF',
+        fournisseur: 'MyTV',
+        langue: 'VF',
+        url_iframe: 'https://voembed.net/embed-cachetest1.html',
+        statut: 'actif',
+      },
+    ]);
+    assert.equal(storage.getStats().mytv_actifs, 1);
+
+    storage.clearAll();
+    assert.equal(storage.getStats().total_films, 0);
+    assert.equal(storage.getStats().total_lecteurs, 0);
+
+    process.env.SUPABASE_URL = 'https://mock-supabase.example.test';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+    const authedStorage = new MovieStorage(dbPath);
+    authedStorage.upsertFilm(
+      'Existing Conflict Film',
+      '111',
+      'https://source.example.test/film/conflict-update/',
+      null,
+    );
+    assert.equal(authedStorage.getStats().total_films, 1);
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/rest/v1/films')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 500,
+              media_type: 'anime',
+              titre: 'Existing Conflict Film S01E01',
+              titre_serie: 'Existing Conflict Film',
+              saison: 1,
+              episode: 1,
+              code_episode: 'S01E01',
+              annee: 2025,
+              slug: 'existing-conflict-film-s01e01',
+              cle_tri: '3_anime|existing-conflict-film|001|0001|2025',
+              tmdb_id: '111',
+              url_source: 'https://source.example.test/film/conflict-update/',
+              lastmod: '2026-12-07T01:00:00Z',
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/rest/v1/lecteurs')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 700,
+              film_id: 500,
+              nom_serveur: 'LECTEUR myTV · VOSTFR',
+              fournisseur: 'MyTV',
+              langue: 'VOSTFR',
+              qualite: '1080p',
+              url_iframe: 'https://voembed.net/embed-conflict700.html',
+              statut: 'mort',
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response('[]', { status: 200 });
+    }) as typeof fetch;
+
+    const hydRes = await authedStorage.hydrateFromSupabase();
+    assert.equal(hydRes.hydrated, true);
+    assert.equal(hydRes.films, 1);
+    assert.equal(hydRes.lecteurs, 1);
+    const afterStats = authedStorage.getStats();
+    assert.equal(afterStats.total_films, 1);
+    assert.equal(afterStats.total_animes_episodes, 1);
+    assert.equal(afterStats.mytv_actifs, 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
