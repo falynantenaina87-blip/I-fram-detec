@@ -492,6 +492,54 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/robots/mytv-anime/start', (req: Request, res: Response) => {
+    const onlyMissing = req.body?.onlyMissing !== false;
+    const engineMode =
+      req.body?.engineMode === 'http'
+        ? 'http'
+        : req.body?.engineMode === 'playwright'
+          ? 'playwright'
+          : undefined;
+    const concurrency = Number(req.body?.concurrency);
+    const delayMinSec = Number(req.body?.delayMinSec);
+    const delayMaxSec = Number(req.body?.delayMaxSec);
+    const useMaxWorkers = req.body?.useMaxWorkers !== false;
+
+    try {
+      orchestrator.startMyTvAnimeRecovery({
+        onlyMissing,
+        engineMode,
+        concurrency: Number.isFinite(concurrency) ? concurrency : undefined,
+        delayMinSec: Number.isFinite(delayMinSec) ? delayMinSec : undefined,
+        delayMaxSec: Number.isFinite(delayMaxSec) ? delayMaxSec : undefined,
+        useMaxWorkers,
+      });
+      res.json({ ok: true, status: orchestrator.getStatusSnapshot() });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Impossible de démarrer le robot MyTV Animés',
+      });
+    }
+  });
+
+  app.post('/api/robots/mytv-anime/reactivate', async (_req: Request, res: Response) => {
+    try {
+      const result = await orchestrator.reactivateExistingMyTvLinks();
+      res.json({
+        ok: true,
+        result,
+        stats: storage.getStats(),
+        status: orchestrator.getStatusSnapshot(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Impossible de réactiver les liens MyTV',
+      });
+    }
+  });
+
   app.post('/api/robots/autopilot/config', (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const updated = orchestrator.updateAutopilotSettings({
@@ -502,6 +550,8 @@ async function startServer(): Promise<void> {
         typeof body.run_health_check === 'boolean' ? body.run_health_check : undefined,
       run_quality_check:
         typeof body.run_quality_check === 'boolean' ? body.run_quality_check : undefined,
+      mytv_focus_mode:
+        typeof body.mytv_focus_mode === 'boolean' ? body.mytv_focus_mode : undefined,
       engine_mode:
         body.engine_mode === 'http' || body.engine_mode === 'playwright'
           ? body.engine_mode

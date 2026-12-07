@@ -751,6 +751,9 @@ export function classifyAndNormalizeMedia(params: {
 function inferProviderFromUrl(urlIframe: string): string {
   try {
     const host = new URL(urlIframe).hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'voembed.net' || host.endsWith('.voembed.net')) {
+      return 'MyTV';
+    }
     const parts = host.split('.').filter(Boolean);
     const core =
       parts.length >= 2 && /^(cdn\d*|player\d*|embed\d*|play|stream|s\d+)$/i.test(parts[0])
@@ -1387,3 +1390,41 @@ export function normalizeWorkerConcurrency(
   return Math.max(1, Math.min(maxWorkers, Math.round(num)));
 }
 
+const MYTV_LABEL_REGEX = /\bmy[\s._-]?tv\b|mytv/i;
+
+export function isMyTvPlayer(params: {
+  urlIframe?: string | null;
+  fournisseur?: string | null;
+  nomServeur?: string | null;
+  rawLabel?: string | null;
+}): boolean {
+  const textFields = [
+    params.fournisseur || '',
+    params.nomServeur || '',
+    params.rawLabel || '',
+  ].join(' ');
+  if (MYTV_LABEL_REGEX.test(textFields)) {
+    return true;
+  }
+
+  const rawUrl = (params.urlIframe || '').trim();
+  if (!rawUrl) return false;
+  if (MYTV_LABEL_REGEX.test(rawUrl)) {
+    return true;
+  }
+
+  try {
+    const parsed = new URL(rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host.includes('mytv') ||
+      /(?:^|\.)my\.tv$/i.test(host) ||
+      /(?:^|\.)voembed\.net$/i.test(host)
+    ) {
+      return true;
+    }
+  } catch {
+    // Ignore malformed URL
+  }
+  return false;
+}

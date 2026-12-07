@@ -14,6 +14,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Tv,
   Upload,
 } from 'lucide-react';
 import { SupabaseStatusBar } from './SupabaseStatusWindow';
@@ -55,6 +56,8 @@ interface RobotsWorkspaceProps {
   onStopBatch: () => Promise<void>;
   onStartHealthCheck: (onlyActive: boolean) => Promise<void>;
   onStartQualityCheck: (onlyUnknown: boolean) => Promise<void>;
+  onStartMyTvAnime: (onlyMissing: boolean) => Promise<void>;
+  onReactivateMyTv: () => Promise<void>;
   onPurgeDeadLinks: () => Promise<void>;
   onTestSingleMovie: (url: string) => Promise<SingleMovieTestResult | null>;
   onUpdateAutopilot: (partial: {
@@ -62,6 +65,7 @@ interface RobotsWorkspaceProps {
     interval_minutes?: number;
     run_health_check?: boolean;
     run_quality_check?: boolean;
+    mytv_focus_mode?: boolean;
     engine_mode?: 'playwright' | 'http';
     concurrency?: number;
     delay_min_sec?: number;
@@ -131,6 +135,8 @@ export function RobotsWorkspace({
   onStopBatch,
   onStartHealthCheck,
   onStartQualityCheck,
+  onStartMyTvAnime,
+  onReactivateMyTv,
   onPurgeDeadLinks,
   onTestSingleMovie,
   onUpdateAutopilot,
@@ -147,6 +153,7 @@ export function RobotsWorkspace({
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [confirmPurgeDead, setConfirmPurgeDead] = useState(false);
   const [purgeBusy, setPurgeBusy] = useState(false);
+  const [reactivateMyTvBusy, setReactivateMyTvBusy] = useState(false);
   const sitemapFileInputRef = useRef<HTMLInputElement | null>(null);
   const [browserNotifPermission, setBrowserNotifPermission] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window
@@ -458,8 +465,23 @@ export function RobotsWorkspace({
                 <label className="flex items-center gap-2 text-slate-700">
                   <input
                     type="checkbox"
-                    checked={autopilot.runHealthCheck}
+                    checked={autopilot.mytvFocusMode !== false}
                     disabled={autopilotBusy}
+                    onChange={(e) => {
+                      void onUpdateAutopilot({ mytv_focus_mode: e.target.checked });
+                    }}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  <span className="font-medium text-slate-900">
+                    Focus 100% MyTV (mobiliser le max ×8 ouvriers sur les animés existants)
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2 text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={autopilot.runHealthCheck}
+                    disabled={autopilotBusy || autopilot.mytvFocusMode !== false}
                     onChange={(e) => {
                       void onUpdateAutopilot({ run_health_check: e.target.checked });
                     }}
@@ -472,7 +494,7 @@ export function RobotsWorkspace({
                   <input
                     type="checkbox"
                     checked={autopilot.runQualityCheck}
-                    disabled={autopilotBusy}
+                    disabled={autopilotBusy || autopilot.mytvFocusMode !== false}
                     onChange={(e) => {
                       void onUpdateAutopilot({ run_quality_check: e.target.checked });
                     }}
@@ -854,6 +876,7 @@ export function RobotsWorkspace({
                     <option value={2}>2 ouvriers (Équilibré)</option>
                     <option value={3}>3 ouvriers (Standard)</option>
                     <option value={4}>4 ouvriers (Rapide)</option>
+                    <option value={5}>5 ouvriers (Tous les robots)</option>
                     <option value={6}>6 ouvriers (Turbo · Recommandé Render)</option>
                     <option value={8}>8 ouvriers (Max · Ultra-rapide)</option>
                   </select>
@@ -1203,6 +1226,157 @@ export function RobotsWorkspace({
                     <span>Tout ré-analyser</span>
                   </button>
                 </>
+              )}
+            </div>
+          </article>
+
+          {/* Robot 5 : Récupération ciblée MyTV (Animés existants uniquement) */}
+          <article className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6 md:col-span-2">
+            <div>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    05. Robot MyTV Animés (Existants uniquement)
+                  </h2>
+                  {autopilot.mytvFocusMode !== false && (
+                    <span className="rounded-md bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-800">
+                      Focus actif · Max ×8 ouvriers
+                    </span>
+                  )}
+                </div>
+                <Tv className="h-4 w-4 text-slate-400" aria-hidden="true" />
+              </div>
+              <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                Extrait uniquement le lecteur <strong>MyTV</strong> sur les animés déjà présents en base sans retraiter le sitemap et sans toucher aux autres lecteurs ni aux titres. Les liens MyTV restent toujours actifs (protection anti-pub et double-clic automatique sur les redirections).
+              </p>
+
+              <dl className="mt-5 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 text-xs sm:grid-cols-3">
+                <div>
+                  <dt className="text-slate-500">Animés avec MyTV</dt>
+                  <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-slate-900">
+                    {stats.animes_avec_mytv ?? 0} / {stats.total_animes_episodes}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Lecteurs MyTV actifs</dt>
+                  <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-emerald-700">
+                    {stats.mytv_actifs ?? 0}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">MyTV marqués morts</dt>
+                  <dd className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-slate-700">
+                    {stats.mytv_morts ?? 0}
+                  </dd>
+                </div>
+              </dl>
+
+              {robotStatus.activeRobot === 'mytv_anime' && (
+                <div className="mt-4 rounded-lg border border-blue-100 bg-blue-50/70 px-3 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 font-mono tabular-nums text-blue-900">
+                    <span>
+                      {robotStatus.current}/{robotStatus.total} ({progressPct}%)
+                    </span>
+                    <span className="font-semibold">Restant : {etaText}</span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-blue-200">
+                    <div
+                      className="h-full bg-blue-600 transition-all duration-300"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                  <p className="mt-1 font-mono text-[11px] tabular-nums text-blue-700">
+                    Vitesse : {speedText} · Écoulé : {elapsedText} · MyTV sauvés : {robotStatus.playersSaved}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-6 space-y-2.5">
+              {robotStatus.activeRobot === 'mytv_anime' &&
+              (robotStatus.status === 'running' || robotStatus.status === 'paused') ? (
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <button
+                    type="button"
+                    onClick={robotStatus.status === 'paused' ? onResumeBatch : onPauseBatch}
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50"
+                  >
+                    {robotStatus.status === 'paused' ? (
+                      <>
+                        <Play className="h-4 w-4" aria-hidden="true" />
+                        <span>Reprendre</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="h-4 w-4" aria-hidden="true" />
+                        <span>Pause</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onStopBatch}
+                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-red-600 px-3 py-2.5 text-sm font-medium text-white hover:bg-red-700"
+                  >
+                    <Square className="h-4 w-4" aria-hidden="true" />
+                    <span>Arrêter</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <button
+                    type="button"
+                    onClick={() => onStartMyTvAnime(true)}
+                    disabled={
+                      isBusy ||
+                      stats.total_animes_episodes === 0 ||
+                      (stats.animes_avec_mytv ?? 0) >= stats.total_animes_episodes
+                    }
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                  >
+                    <Tv className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {autopilot.mytvFocusMode !== false
+                        ? 'Compléter animés sans MyTV (Max ×8)'
+                        : 'Compléter animés sans MyTV'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onStartMyTvAnime(false)}
+                    disabled={isBusy || stats.total_animes_episodes === 0}
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span>
+                      {autopilot.mytvFocusMode !== false
+                        ? 'Scanner tous les animés existants (Max ×8)'
+                        : 'Scanner tous les animés existants'}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {(stats.mytv_morts ?? 0) > 0 && (
+                <button
+                  type="button"
+                  disabled={isBusy || reactivateMyTvBusy}
+                  onClick={async () => {
+                    setReactivateMyTvBusy(true);
+                    try {
+                      await onReactivateMyTv();
+                    } finally {
+                      setReactivateMyTvBusy(false);
+                    }
+                  }}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {reactivateMyTvBusy
+                      ? 'Réactivation en cours...'
+                      : `Réactiver ${stats.mytv_morts} lecteur(s) MyTV marqué(s) mort(s)`}
+                  </span>
+                </button>
               )}
             </div>
           </article>

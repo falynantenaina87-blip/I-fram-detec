@@ -6,6 +6,7 @@ import { chromium, type Browser, type BrowserContext, type Page, type Response }
 import type {
   AutopilotConfigRecord,
   BackgroundSyncSnapshot,
+  FilmRecord,
   MovieStorage,
   PlayerUpsertInput,
   RobotNotificationRecord,
@@ -24,6 +25,7 @@ import {
   inferQualityFromLabels,
   isContainerIframeUrl,
   isIgnoredIframeUrl,
+  isMyTvPlayer,
   normalizeBaseUrl,
   normalizeLanguage,
   normalizePlayerInfo,
@@ -88,6 +90,7 @@ export interface AutopilotStatusSnapshot {
   intervalMinutes: number;
   runHealthCheck: boolean;
   runQualityCheck: boolean;
+  mytvFocusMode: boolean;
   engineMode: 'playwright' | 'http';
   concurrency: number;
   delayMinSec: number;
@@ -97,8 +100,17 @@ export interface AutopilotStatusSnapshot {
   preflight: PreflightTestSnapshot | null;
 }
 
+export interface MyTvAnimeRecoveryOptions {
+  onlyMissing?: boolean;
+  engineMode?: 'playwright' | 'http';
+  concurrency?: number;
+  delayMinSec?: number;
+  delayMaxSec?: number;
+  useMaxWorkers?: boolean;
+}
+
 export interface RobotStatusSnapshot {
-  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check' | 'quality_check';
+  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check' | 'quality_check' | 'mytv_anime';
   status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
   hydrating: boolean;
   current: number;
@@ -480,7 +492,7 @@ export class RobotOrchestrator {
       playersSaved: this.playersSaved,
       deadDetected: this.deadDetected,
       workersActive: this.workersActive,
-      workersConfigured: autoCfg.concurrency,
+      workersConfigured: autoCfg.mytv_focus_mode ? 8 : autoCfg.concurrency,
       currentUrl: this.currentUrl,
       timing: {
         elapsedMs: timingSnap.elapsedMs,
@@ -502,6 +514,7 @@ export class RobotOrchestrator {
         intervalMinutes: autoCfg.interval_minutes,
         runHealthCheck: autoCfg.run_health_check,
         runQualityCheck: autoCfg.run_quality_check,
+        mytvFocusMode: autoCfg.mytv_focus_mode,
         engineMode: autoCfg.engine_mode,
         concurrency: autoCfg.concurrency,
         delayMinSec: autoCfg.delay_min_sec,
@@ -556,7 +569,21 @@ export class RobotOrchestrator {
   private async checkDeadLink(
     iframeUrl: string,
     referer: string,
+    hints?: { fournisseur?: string | null; nomServeur?: string | null },
   ): Promise<{ statut: 'actif' | 'mort'; detail: string }> {
+    if (
+      isMyTvPlayer({
+        urlIframe: iframeUrl,
+        fournisseur: hints?.fournisseur,
+        nomServeur: hints?.nomServeur,
+      })
+    ) {
+      return {
+        statut: 'actif',
+        detail: 'MyTV protégé (pubs ignorées)',
+      };
+    }
+
     try {
       const safeUrl = validatePublicHttpUrl(iframeUrl);
       const controller = new AbortController();
@@ -600,6 +627,12 @@ export class RobotOrchestrator {
     referer: string,
     hints?: { nomServeur?: string; fournisseur?: string; rawLabel?: string },
   ): Promise<{ statut: 'actif' | 'mort'; qualite: VideoQuality; detail: string }> {
+    const isMyTv = isMyTvPlayer({
+      urlIframe: iframeUrl,
+      fournisseur: hints?.fournisseur,
+      nomServeur: hints?.nomServeur,
+      rawLabel: hints?.rawLabel,
+    });
     const labelQuality = inferQualityFromLabels({
       nomServeur: hints?.nomServeur,
       fournisseur: hints?.fournisseur,
@@ -627,6 +660,13 @@ export class RobotOrchestrator {
         finalEmbedUrl = resp.url || safeUrl;
         if (resp.status === 404 || resp.status === 410) {
           await resp.body?.cancel().catch(() => undefined);
+          if (isMyTv) {
+            return {
+              statut: 'actif',
+              qualite: labelQuality,
+              detail: 'MyTV protégé (pubs ignorées)',
+            };
+          }
           return { statut: 'mort', qualite: labelQuality, detail: `HTTP ${resp.status}` };
         }
         if (resp.status === 403 || resp.status === 429 || resp.status >= 500) {
@@ -643,7 +683,7 @@ export class RobotOrchestrator {
       }
 
       const deadEval = evaluateDeadLinkResponse(200, body);
-      if (deadEval.statut === 'mort') {
+      if (deadEval.statut === 'mort' && !isMyTv) {
         return { statut: 'mort', qualite: labelQuality, detail: deadEval.detail };
       }
 
@@ -1088,6 +1128,8 @@ export class RobotOrchestrator {
     tmdbId: string | null;
     lecteurs: Array<PlayerUpsertInput & { detail: string }>;
     needsBrowserFallback: boolean;
+    hasInteractivePlayerControls?: boolean;
+    hasInlineCompleteSources?: boolean;
   }> {
     const resp = await fetch(movieUrl, {
       headers: this.buildHeaders(movieUrl),
@@ -1104,6 +1146,7 @@ export class RobotOrchestrator {
     let preNorm!: ReturnType<typeof classifyAndNormalizeMedia>;
     let hostSelectOptionCount = 0;
     let hasCfpButtons = false;
+    let hasMyTvControlHint = false;
     let embeddedSources: ReturnType<typeof extractMadaraChapterSources> = [];
     let episodeLang = 'Inconnue';
     let scriptIframeCandidates: string[] = [];
@@ -1175,9 +1218,18 @@ export class RobotOrchestrator {
         ) {
           hostSelectQueryValues.push({ value: optVal || label, label });
         }
+        if (isMyTvPlayer({ rawLabel: label, urlIframe: redirectRaw || optVal })) {
+          hasMyTvControlHint = true;
+        }
         return true;
       }).length;
-      hasCfpButtons = $('button.cfp-menu-btn, button.cfp-item').length > 0;
+      const cfpEls = $('button.cfp-menu-btn, button.cfp-item');
+      hasCfpButtons = cfpEls.length > 0;
+      cfpEls.each((_, el) => {
+        if (isMyTvPlayer({ rawLabel: $(el).text() })) {
+          hasMyTvControlHint = true;
+        }
+      });
 
       // 1. Sources Madara embarquées directement dans le script HTML (thisChapterSources)
       embeddedSources = extractMadaraChapterSources(html);
@@ -1500,16 +1552,20 @@ export class RobotOrchestrator {
       const candidateHosts: Array<{ url: string; label: string }> = [...hostSelectRedirects];
       if (candidateHosts.length === 0 && hostSelectQueryValues.length > 1) {
         const baseParsed = new URL(movieUrl);
-        for (const item of hostSelectQueryValues.slice(0, 8)) {
+        for (const item of hostSelectQueryValues.slice(0, 24)) {
           const nextUrl = new URL(baseParsed.toString());
           nextUrl.searchParams.set('host', item.value);
           candidateHosts.push({ url: nextUrl.toString(), label: item.label });
         }
       }
       if (candidateHosts.length > 0) {
+        const prioritizedHosts = [
+          ...candidateHosts.filter((h) => isMyTvPlayer({ rawLabel: h.label, urlIframe: h.url })),
+          ...candidateHosts.filter((h) => !isMyTvPlayer({ rawLabel: h.label, urlIframe: h.url })),
+        ];
         const movieOriginHost = new URL(movieUrl).host;
         await Promise.all(
-          candidateHosts.slice(0, 8).map(async ({ url: hostUrl, label }, idx) => {
+          prioritizedHosts.slice(0, 24).map(async ({ url: hostUrl, label }, idx) => {
             try {
               const safeHostUrl = validatePublicHttpUrl(hostUrl, movieOriginHost);
               if (safeHostUrl === movieUrl) return;
@@ -1617,16 +1673,27 @@ export class RobotOrchestrator {
     }
 
     const lecteurs = sortLecteursDeterministically(Array.from(lecteursMap.values()));
+    const hasMyTvExtracted = lecteurs.some((l) =>
+      isMyTvPlayer({
+        urlIframe: l.url_iframe,
+        fournisseur: l.fournisseur,
+        nomServeur: l.nom_serveur,
+      }),
+    );
     const needsBrowserFallback =
       lecteurs.length === 0 ||
       unresolvedContainerCount > 0 ||
       (hasCfpButtons && resolveApiCount === 0) ||
+      (hasMyTvControlHint && !hasMyTvExtracted) ||
       (hostSelectOptionCount > 1 && embeddedSources.length === 0 && resolveApiCount === 0 && lecteurs.length <= 1);
 
     if (verifyDeadLinks && lecteurs.length > 0 && !needsBrowserFallback) {
       await Promise.all(
         lecteurs.map(async (l) => {
-          const res = await this.checkDeadLink(l.url_iframe, movieUrl);
+          const res = await this.checkDeadLink(l.url_iframe, movieUrl, {
+            fournisseur: l.fournisseur,
+            nomServeur: l.nom_serveur,
+          });
           l.statut = res.statut;
           l.detail = res.detail;
         }),
@@ -1646,6 +1713,8 @@ export class RobotOrchestrator {
       tmdbId,
       lecteurs: sortLecteursDeterministically(lecteurs),
       needsBrowserFallback,
+      hasInteractivePlayerControls: hasCfpButtons || hostSelectOptionCount > 1,
+      hasInlineCompleteSources: embeddedSources.length > 0 || resolveApiCount > 0,
     };
   }
 
@@ -1879,8 +1948,22 @@ export class RobotOrchestrator {
           urlIframe: capturedUrl,
           fallbackLang: episodeLang,
         });
-        const statut: 'actif' | 'mort' = networkDeadUrls.has(capturedUrl) ? 'mort' : 'actif';
-        const detail = statut === 'mort' ? 'HTTP 404/410 réseau' : 'OK';
+        const isMyTv = isMyTvPlayer({
+          urlIframe: capturedUrl,
+          fournisseur: playerInfo.fournisseur,
+          nomServeur: playerInfo.nom_serveur,
+          rawLabel: rawItemLabel,
+        });
+        const statut: 'actif' | 'mort' = isMyTv
+          ? 'actif'
+          : networkDeadUrls.has(capturedUrl)
+            ? 'mort'
+            : 'actif';
+        const detail = isMyTv
+          ? 'MyTV protégé (pubs ignorées)'
+          : statut === 'mort'
+            ? 'HTTP 404/410 réseau'
+            : 'OK';
         lecteursMap.set(capturedUrl, {
           nom_serveur: playerInfo.nom_serveur,
           fournisseur: playerInfo.fournisseur,
@@ -2107,7 +2190,18 @@ export class RobotOrchestrator {
               const prevDomIframes = new Set(await readAllFrameIframes());
 
               await itemBtn.click({ timeout: 5000 });
-              const resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
+              if (!page.url().startsWith(pageOrigin)) {
+                await page.goto(movieUrl, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => undefined);
+                await menuBtn.click({ timeout: 3000 }).catch(() => undefined);
+                await page.waitForTimeout(300);
+                await itemBtn.click({ timeout: 5000 }).catch(() => undefined);
+              }
+              let resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
+              // Si une pub ou un overlay a intercepté le 1er clic (comportement MyTV : clic -> pub -> retour -> 2e clic)
+              if (resolvedUrls.length === 0) {
+                await itemBtn.click({ timeout: 4000, force: true }).catch(() => undefined);
+                resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
+              }
 
               for (const capturedUrl of resolvedUrls) {
                 await registerCapturedUrl(capturedUrl, serverLabel, itemText);
@@ -2129,7 +2223,15 @@ export class RobotOrchestrator {
             const prevPlayCount = latestPlayUrls.length;
             const prevDomIframes = new Set(await readAllFrameIframes());
             await itemBtn.click({ timeout: 5000 });
-            const resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
+            if (!page.url().startsWith(pageOrigin)) {
+              await page.goto(movieUrl, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => undefined);
+              await itemBtn.click({ timeout: 5000 }).catch(() => undefined);
+            }
+            let resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
+            if (resolvedUrls.length === 0) {
+              await itemBtn.click({ timeout: 4000, force: true }).catch(() => undefined);
+              resolvedUrls = await resolveBestIframeAfterClick(prevPlayCount, prevDomIframes);
+            }
             for (const capturedUrl of resolvedUrls) {
               await registerCapturedUrl(capturedUrl, `Serveur ${i + 1}`, itemText);
             }
@@ -2157,7 +2259,10 @@ export class RobotOrchestrator {
         await Promise.all(
           finalLecteurs.map(async (l) => {
             if (l.statut !== 'actif') return;
-            const res = await this.checkDeadLink(l.url_iframe, movieUrl);
+            const res = await this.checkDeadLink(l.url_iframe, movieUrl, {
+              fournisseur: l.fournisseur,
+              nomServeur: l.nom_serveur,
+            });
             l.statut = res.statut;
             l.detail = res.detail;
           }),
@@ -2237,7 +2342,22 @@ export class RobotOrchestrator {
         reqUrl.includes('doubleclick.net') ||
         reqUrl.includes('googletagmanager.com') ||
         reqUrl.includes('google-analytics.com') ||
-        reqUrl.includes('facebook.net')
+        reqUrl.includes('facebook.net') ||
+        reqUrl.includes('popads.') ||
+        reqUrl.includes('popcash.') ||
+        reqUrl.includes('propellerads.') ||
+        reqUrl.includes('adsterra') ||
+        reqUrl.includes('monetag') ||
+        reqUrl.includes('hilltopads') ||
+        reqUrl.includes('clickadu') ||
+        reqUrl.includes('exoclick') ||
+        reqUrl.includes('juicyads') ||
+        reqUrl.includes('trafficjunky') ||
+        reqUrl.includes('acscdn.') ||
+        reqUrl.includes('onclkds.') ||
+        reqUrl.includes('admaven') ||
+        reqUrl.includes('ad-maven') ||
+        reqUrl.includes('bidvertiser')
       ) {
         return route.abort();
       }
@@ -2245,7 +2365,7 @@ export class RobotOrchestrator {
     });
 
     await context.addInitScript(
-      "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });",
+      "Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); window.open = () => null;",
     );
 
     const cookie = this.getServerCookie();
@@ -3312,7 +3432,10 @@ export class RobotOrchestrator {
                 return;
               }
 
-              const result = await this.checkDeadLink(target.url_iframe, target.url_source);
+              const result = await this.checkDeadLink(target.url_iframe, target.url_source, {
+                fournisseur: target.fournisseur,
+                nomServeur: target.nom_serveur,
+              });
               this.db.updateLecteurStatus(target.id, result.statut);
               statusUpdates.push({
                 urlSource: target.url_source,
@@ -3397,6 +3520,417 @@ export class RobotOrchestrator {
       this.pauseRequested = false;
       this.progressTracker.resume();
       this.addLog('Arrêt immédiat demandé.');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ROBOT 5 : RÉCUPÉRATION CIBLÉE MYTV (ANIMÉS EXISTANTS UNIQUEMENT, SANS SITEMAP)
+  // -------------------------------------------------------------------------
+  async reactivateExistingMyTvLinks(): Promise<{
+    localReactivated: number;
+    supabaseReactivated: number;
+  }> {
+    const res = await this.db.reactivateMyTvLecteurs();
+    if (res.localReactivated > 0 || res.supabaseReactivated > 0) {
+      this.addLog(
+        `MyTV réactivés : ${res.localReactivated} en local SQLite, ${res.supabaseReactivated} sur Supabase.`,
+      );
+    }
+    return res;
+  }
+
+  startMyTvAnimeRecovery(options: MyTvAnimeRecoveryOptions = {}): void {
+    if (this.hydrating) {
+      throw new Error(
+        'Restauration initiale depuis Supabase en cours : patientez quelques secondes.',
+      );
+    }
+    if (this.status === 'running' || this.status === 'paused' || this.autopilotRunning) {
+      throw new Error('Un robot est déjà actif.');
+    }
+
+    const totalAnimes = this.db.countExistingAnimes(false);
+    if (totalAnimes === 0) {
+      throw new Error('Aucun animé existant en base de données.');
+    }
+
+    this.activeRobot = 'mytv_anime';
+    this.status = 'running';
+    this.pauseRequested = false;
+    this.stopRequested = false;
+    this.current = 0;
+    this.total = totalAnimes;
+    this.skipped = 0;
+    this.errors = 0;
+    this.playersSaved = 0;
+    this.deadDetected = 0;
+    this.currentUrl = '';
+
+    void this.runMyTvAnimeRecoveryLoop(options);
+  }
+
+  private async runMyTvAnimeRecoveryLoop(options: MyTvAnimeRecoveryOptions): Promise<void> {
+    const autoCfg = this.db.getAutopilotConfig();
+    const onlyMissing = options.onlyMissing !== false;
+    const engineMode = options.engineMode || autoCfg.engine_mode || 'playwright';
+    const usePlaywright = engineMode === 'playwright' && Boolean(detectChromiumExecutable());
+    const maxMode = options.useMaxWorkers !== false && (autoCfg.mytv_focus_mode || options.concurrency === undefined);
+    const workerCount = maxMode
+      ? normalizeWorkerConcurrency(8, 'http')
+      : normalizeWorkerConcurrency(options.concurrency ?? autoCfg.concurrency, 'http');
+    const delayMinSec = Number.isFinite(options.delayMinSec)
+      ? Math.max(0, Number(options.delayMinSec))
+      : maxMode
+        ? 0.1
+        : 0.25;
+    const delayMaxSec = Number.isFinite(options.delayMaxSec)
+      ? Math.max(delayMinSec, Number(options.delayMaxSec))
+      : maxMode
+        ? Math.max(delayMinSec, 0.4)
+        : Math.max(delayMinSec, 0.8);
+
+    this.workersConfigured = workerCount;
+    this.workersActive = 1;
+
+    let fallbackBrowser: Browser | null = null;
+    let fallbackContext: BrowserContext | null = null;
+    let fallbackUses = 0;
+    let playwrightQueue: Promise<void> = Promise.resolve();
+    const MAX_BROWSER_USES = process.env.RENDER ? 15 : 40;
+    const RSS_PRESSURE_BYTES = 360 * 1024 * 1024;
+
+    const closeFallbackBrowser = async (): Promise<void> => {
+      const ctx = fallbackContext;
+      const br = fallbackBrowser;
+      fallbackContext = null;
+      fallbackBrowser = null;
+      fallbackUses = 0;
+      if (ctx) await ctx.close().catch(() => undefined);
+      if (br) await br.close().catch(() => undefined);
+    };
+
+    const runPlaywrightFallback = async (movieUrl: string) => {
+      let resultPromise!: Promise<
+        Awaited<ReturnType<RobotOrchestrator['extractMovieWithPlaywrightContext']>>
+      >;
+      const task = playwrightQueue.then(async () => {
+        if (fallbackBrowser && !fallbackBrowser.isConnected()) {
+          await closeFallbackBrowser();
+        }
+        if (!fallbackBrowser || !fallbackContext) {
+          if (process.env.RENDER && process.memoryUsage().rss > 235 * 1024 * 1024) {
+            this.db.checkpointWal();
+            await sleep(150);
+            if (process.memoryUsage().rss > 245 * 1024 * 1024) {
+              throw new Error(
+                'Mémoire Render saturée pour Chromium : passage recommandé en « HTTP / API Rapide ».',
+              );
+            }
+          }
+          const launched = await this.launchPlaywrightBrowser(new URL(movieUrl).origin);
+          fallbackBrowser = launched.browser;
+          fallbackContext = launched.context;
+          fallbackUses = 0;
+        }
+        try {
+          const res = await this.extractMovieWithPlaywrightContext(
+            fallbackContext,
+            movieUrl,
+            false,
+          );
+          fallbackUses += 1;
+          const rss = process.memoryUsage().rss;
+          if (fallbackUses >= MAX_BROWSER_USES || (process.env.RENDER && rss > RSS_PRESSURE_BYTES)) {
+            await closeFallbackBrowser();
+          }
+          return res;
+        } catch (err) {
+          await closeFallbackBrowser();
+          throw err;
+        }
+      });
+      resultPromise = task;
+      playwrightQueue = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return resultPromise;
+    };
+
+    const extractSmartForMyTv = async (movieUrl: string) => {
+      let httpCandidate: Awaited<ReturnType<RobotOrchestrator['extractMovieViaHttp']>> | null = null;
+      let httpError: Error | null = null;
+      try {
+        httpCandidate = await this.extractMovieViaHttp(movieUrl, false);
+      } catch (err) {
+        httpError = err instanceof Error ? err : new Error('Échec HTTP');
+      }
+
+      const httpHasMyTv = Boolean(
+        httpCandidate?.lecteurs.some((l) =>
+          isMyTvPlayer({
+            urlIframe: l.url_iframe,
+            fournisseur: l.fournisseur,
+            nomServeur: l.nom_serveur,
+          }),
+        ),
+      );
+
+      if (httpCandidate && httpHasMyTv) {
+        return httpCandidate;
+      }
+
+      if (usePlaywright) {
+        const msg = httpError?.message.toLowerCase() || '';
+        const shouldTryPlaywright =
+          Boolean(httpCandidate?.needsBrowserFallback) ||
+          Boolean(httpCandidate?.hasInteractivePlayerControls && !httpCandidate?.hasInlineCompleteSources) ||
+          httpCandidate?.lecteurs.length === 0 ||
+          msg.includes('403') ||
+          msg.includes('503') ||
+          msg.includes('cloudflare');
+
+        if (shouldTryPlaywright) {
+          return runPlaywrightFallback(movieUrl);
+        }
+      }
+
+      if (httpError) {
+        throw httpError;
+      }
+      return httpCandidate!;
+    };
+
+    const supabasePendingBatch: Array<{
+      film: FilmRecord;
+      lecteurs: PlayerUpsertInput[];
+    }> = [];
+    let activeFlushPromise: Promise<void> = Promise.resolve();
+    let flushInFlight = false;
+
+    const flushSupabaseMyTvBatch = async (force = false): Promise<void> => {
+      if (!this.db.isSupabaseConfigured()) return;
+      if (!force && supabasePendingBatch.length < 25) return;
+      if (supabasePendingBatch.length === 0) {
+        if (force) await activeFlushPromise;
+        return;
+      }
+
+      if (flushInFlight) {
+        await activeFlushPromise;
+      }
+      if (supabasePendingBatch.length === 0) return;
+
+      const itemsToSync = supabasePendingBatch.splice(0, 50);
+      flushInFlight = true;
+      activeFlushPromise = (async () => {
+        try {
+          const res = await this.db.syncLecteursOnlyBatchToSupabase(itemsToSync);
+          if (res.errors.length > 0) {
+            this.addLog(`⚠ Synchro MyTV Supabase : ${res.errors[0]}`);
+          } else if (res.lecteursSynced > 0) {
+            this.addLog(
+              `  ↳ Lot MyTV synchronisé vers Supabase (${res.lecteursSynced} lecteur(s) MyTV).`,
+            );
+          }
+        } catch (err) {
+          this.addLog(
+            `⚠ Synchro MyTV Supabase : ${err instanceof Error ? err.message : 'Erreur réseau'}`,
+          );
+        } finally {
+          flushInFlight = false;
+        }
+      })();
+
+      if (force) {
+        await activeFlushPromise;
+        if (supabasePendingBatch.length > 0) {
+          await flushSupabaseMyTvBatch(true);
+        }
+      }
+    };
+
+    try {
+      const reactRes = await this.reactivateExistingMyTvLinks();
+      if (reactRes.localReactivated > 0 || reactRes.supabaseReactivated > 0) {
+        this.addLog(
+          `Réactivation préalable des MyTV existants : ${reactRes.localReactivated} local, ${reactRes.supabaseReactivated} Supabase.`,
+        );
+      }
+
+      const totalTargets = this.db.countExistingAnimes(onlyMissing);
+      this.total = totalTargets;
+      if (totalTargets === 0) {
+        this.progressTracker.start(0, 'animés');
+        this.status = 'completed';
+        this.addLog('Tous les animés existants possèdent déjà un lecteur MyTV actif.');
+        return;
+      }
+
+      this.progressTracker.start(totalTargets, 'animés');
+      this.addLog(
+        `Robot MyTV Animés démarré (${
+          onlyMissing ? 'animés sans MyTV uniquement' : 'tous les animés existants'
+        }, sans re-traiter le sitemap) : ${totalTargets} fiche(s) animé à analyser (x${workerCount}).`,
+      );
+
+      let lastId = 0;
+      const DB_PAGE_SIZE = 300;
+      let processedCount = 0;
+      let consecutiveBlocks = 0;
+
+      while (!this.stopRequested) {
+        const pageRows = this.db.getExistingAnimesBatch(onlyMissing, lastId, DB_PAGE_SIZE);
+        if (pageRows.length === 0) {
+          break;
+        }
+        lastId = pageRows[pageRows.length - 1].id;
+
+        let cursor = 0;
+        const poolSize = Math.max(1, Math.min(workerCount, pageRows.length));
+        this.workersActive = poolSize;
+
+        const runWorker = async (workerId: number): Promise<void> => {
+          while (!this.stopRequested) {
+            while (this.pauseRequested && !this.stopRequested) {
+              this.status = 'paused';
+              await sleep(400);
+            }
+            if (this.stopRequested) {
+              this.status = 'stopped';
+              break;
+            }
+            if (cursor >= pageRows.length) {
+              break;
+            }
+            const anime = pageRows[cursor];
+            cursor += 1;
+
+            this.status = 'running';
+            this.currentUrl = anime.url_source;
+
+            try {
+              const safeUrl = validatePublicHttpUrl(anime.url_source);
+              const extracted = await extractSmartForMyTv(safeUrl);
+              consecutiveBlocks = 0;
+
+              const mytvLecteurs = extracted.lecteurs
+                .filter((l) =>
+                  isMyTvPlayer({
+                    urlIframe: l.url_iframe,
+                    fournisseur: l.fournisseur,
+                    nomServeur: l.nom_serveur,
+                  }),
+                )
+                .map((l) => ({
+                  ...l,
+                  statut: 'actif' as const,
+                  detail: 'MyTV conservé actif',
+                }));
+
+              processedCount += 1;
+              this.current = processedCount;
+              this.progressTracker.update(processedCount, totalTargets);
+
+              if (mytvLecteurs.length > 0) {
+                const savedCount = this.db.saveLecteurs(anime.id, mytvLecteurs);
+                this.playersSaved += savedCount;
+                if (this.db.isSupabaseConfigured()) {
+                  supabasePendingBatch.push({
+                    film: anime,
+                    lecteurs: mytvLecteurs,
+                  });
+                  await flushSupabaseMyTvBatch(false);
+                }
+                this.addLog(
+                  `[Ouvrier ${workerId} · ${processedCount}/${totalTargets}] ${anime.titre} : +${savedCount} lecteur(s) MyTV intégré(s)`,
+                );
+              } else {
+                this.skipped += 1;
+                if (processedCount <= 5 || processedCount % 50 === 0) {
+                  this.addLog(
+                    `[Ouvrier ${workerId} · ${processedCount}/${totalTargets}] ${anime.titre} : aucun MyTV sur la fiche`,
+                  );
+                }
+              }
+            } catch (err) {
+              this.errors += 1;
+              processedCount += 1;
+              this.current = processedCount;
+              this.progressTracker.update(processedCount, totalTargets);
+              const errMsg = (err instanceof Error ? err.message : 'Échec').slice(0, 200);
+              this.addLog(
+                `Erreur MyTV [Ouvrier ${workerId} · ${processedCount}/${totalTargets}] ${anime.url_source} : ${errMsg}`,
+              );
+
+              const lowerErr = errMsg.toLowerCase();
+              if (
+                lowerErr.includes('403') ||
+                lowerErr.includes('429') ||
+                lowerErr.includes('503') ||
+                lowerErr.includes('cloudflare') ||
+                lowerErr.includes('timeout')
+              ) {
+                consecutiveBlocks += 1;
+                if (consecutiveBlocks >= 5) {
+                  consecutiveBlocks = 0;
+                  this.addLog('Protection anti-bot détectée : pause automatique 6s.');
+                  await sleep(6000);
+                }
+              }
+            }
+
+            if (cursor < pageRows.length && !this.stopRequested && delayMaxSec > 0) {
+              const minMs = delayMinSec * 1000;
+              const maxMs = Math.max(minMs, delayMaxSec * 1000);
+              const delayMs = minMs + Math.random() * (maxMs - minMs);
+              if (delayMs > 5) {
+                await sleep(delayMs);
+              }
+            }
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: poolSize }, (_, idx) => runWorker(idx + 1)),
+        );
+        this.db.checkpointWal();
+
+        if (pageRows.length < DB_PAGE_SIZE) {
+          break;
+        }
+      }
+
+      await flushSupabaseMyTvBatch(true);
+
+      if (this.stopRequested) {
+        this.status = 'stopped';
+        this.addLog('Arrêt du Robot MyTV Animés confirmé.');
+      } else {
+        this.status = 'completed';
+        const summaryMsg = `Intégration MyTV terminée : ${this.playersSaved} lecteur(s) MyTV intégré(s), ${this.skipped} animé(s) sans MyTV, ${this.errors} erreur(s).`;
+        this.addLog(summaryMsg);
+        await this.notifyUser({
+          level: this.errors > 0 && this.playersSaved === 0 ? 'warning' : 'success',
+          stage: 'mytv_anime',
+          title: 'Intégration MyTV Animés terminée',
+          message: summaryMsg,
+          playersFound: this.playersSaved,
+          sendWebhook: false,
+        });
+      }
+    } catch (err) {
+      this.status = 'error';
+      this.addLog(
+        `Erreur Robot MyTV Animés : ${err instanceof Error ? err.message : 'Inconnue'}`,
+      );
+    } finally {
+      await closeFallbackBrowser();
+      this.db.checkpointWal();
+      this.progressTracker.finish();
+      this.activeRobot = 'idle';
+      this.workersActive = 0;
+      this.currentUrl = '';
     }
   }
 
@@ -3501,6 +4035,66 @@ export class RobotOrchestrator {
     this.addLog(`Autopilote : début du cycle (${triggerLabel}).`);
 
     try {
+      if (cfg.mytv_focus_mode && !forceFullReanalysis) {
+        this.addLog(
+          'Mode Focus MyTV actif : mobilisation maximale (x8 ouvriers) uniquement sur la détection MyTV des animés existants (sans retraiter le sitemap).',
+        );
+        const reactRes = await this.reactivateExistingMyTvLinks();
+        if (reactRes.localReactivated > 0 || reactRes.supabaseReactivated > 0) {
+          this.addLog(
+            `MyTV réactivés avant cycle : ${reactRes.localReactivated} local, ${reactRes.supabaseReactivated} Supabase.`,
+          );
+        }
+
+        const missingAnimes = this.db.countExistingAnimes(true);
+        if (missingAnimes === 0) {
+          const totalAnimes = this.db.countExistingAnimes(false);
+          const msg =
+            totalAnimes > 0
+              ? `${totalAnimes} animé(s) existant(s) déjà équipés d’un lecteur MyTV actif.`
+              : 'Aucun animé existant à traiter pour le moment.';
+          this.preflightResult = {
+            ok: true,
+            playersCount: this.db.getStats().mytv_actifs ?? 0,
+            title: 'Focus MyTV à jour',
+            message: msg,
+            testedAt: new Date().toISOString(),
+          };
+          this.addLog(`Focus MyTV : ${msg}`);
+          return;
+        }
+
+        this.activeRobot = 'mytv_anime';
+        this.status = 'running';
+        this.pauseRequested = false;
+        this.stopRequested = false;
+        this.current = 0;
+        this.total = missingAnimes;
+        this.skipped = 0;
+        this.errors = 0;
+        this.playersSaved = 0;
+        this.deadDetected = 0;
+        this.currentUrl = '';
+
+        await this.runMyTvAnimeRecoveryLoop({
+          onlyMissing: true,
+          engineMode: cfg.engine_mode,
+          concurrency: 8,
+          delayMinSec: 0.1,
+          delayMaxSec: 0.4,
+          useMaxWorkers: true,
+        });
+
+        this.preflightResult = {
+          ok: true,
+          playersCount: this.db.getStats().mytv_actifs ?? 0,
+          title: 'Focus MyTV terminé',
+          message: `${this.playersSaved} lecteur(s) MyTV intégré(s) sur ${missingAnimes} animé(s) ciblé(s) (capacité max x8).`,
+          testedAt: new Date().toISOString(),
+        };
+        return;
+      }
+
       const baseUrl = this.getSourceBaseUrl();
       if (!baseUrl) {
         const diag = diagnosePreflightFailure({ errorMessage: 'SOURCE_BASE_URL manquante' });

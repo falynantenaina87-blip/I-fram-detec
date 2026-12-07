@@ -16,6 +16,7 @@ import {
   isContainerIframeUrl,
   isExtractableMediaUrl,
   isIgnoredIframeUrl,
+  isMyTvPlayer,
   normalizeBaseUrl,
   normalizeLanguage,
   normalizePlayerInfo,
@@ -660,4 +661,39 @@ test('sortLecteursDeterministically prioritizes higher video quality within same
   );
 });
 
+test('isMyTvPlayer detects MyTV across URLs, provider names, server labels, and raw labels without false positives', () => {
+  assert.equal(isMyTvPlayer({ urlIframe: 'https://www.my.tv/embed/12345' }), true);
+  assert.equal(isMyTvPlayer({ urlIframe: 'https://play.mytv.example/e/abc' }), true);
+  assert.equal(
+    isMyTvPlayer({
+      urlIframe: 'https://cdn.example.test/e/xyz',
+      fournisseur: 'Mytv',
+      nomServeur: 'Serveur 3 · Mytv',
+    }),
+    true,
+  );
+  assert.equal(
+    isMyTvPlayer({
+      urlIframe: 'https://cdn.example.test/e/xyz',
+      rawLabel: 'LECTEUR MY TV',
+    }),
+    true,
+  );
+  assert.equal(isMyTvPlayer({ urlIframe: 'https://voembed.net/embed-6o5hij4v8te1.html' }), true);
+  assert.equal(
+    normalizePlayerInfo({
+      rawServerLabel: 'Serveur 1',
+      urlIframe: 'https://voembed.net/embed-6o5hij4v8te1.html',
+    }).fournisseur,
+    'MyTV',
+  );
+  assert.equal(
+    isMyTvPlayer({
+      urlIframe: 'https://vidzy.org/embed-123.html',
+      fournisseur: 'Vidzy',
+      nomServeur: 'Serveur 1 · Vidzy',
+    }),
+    false,
+  );
+});
 

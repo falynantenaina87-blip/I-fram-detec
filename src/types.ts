@@ -34,6 +34,9 @@ export interface CatalogStats {
   lecteurs_morts: number;
   lecteurs_qualite_connue: number;
   lecteurs_hd_ou_plus: number;
+  mytv_actifs?: number;
+  mytv_morts?: number;
+  animes_avec_mytv?: number;
 }
 
 export interface LecteurItem {
@@ -88,6 +91,7 @@ export interface AutopilotStatusSnapshot {
   intervalMinutes: number;
   runHealthCheck: boolean;
   runQualityCheck: boolean;
+  mytvFocusMode?: boolean;
   engineMode: 'playwright' | 'http';
   concurrency: number;
   delayMinSec: number;
@@ -128,7 +132,7 @@ export interface BackgroundSyncSnapshot {
 }
 
 export interface RobotStatusSnapshot {
-  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check' | 'quality_check';
+  activeRobot: 'idle' | 'sitemap' | 'extractor' | 'health_check' | 'quality_check' | 'mytv_anime';
   status: 'idle' | 'running' | 'paused' | 'completed' | 'stopped' | 'error';
   hydrating?: boolean;
   current: number;

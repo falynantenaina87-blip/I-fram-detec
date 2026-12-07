@@ -757,3 +757,116 @@ test('legacy database without run_quality_check or concurrency migrates seamless
   }
 });
 
+test('MyTV players are always kept active, reactivated if previously marked dead, and queried per existing anime', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-mytv-test-'));
+  const dbPath = path.join(dir, 'test.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  try {
+    const storage = new MovieStorage(dbPath);
+    const filmId = storage.upsertFilm('Film Test', '100', 'https://source.org/film/film-test/', null, {
+      media_type: 'film',
+    });
+    const anime1Id = storage.upsertFilm('Naruto 001 VOSTFR', null, 'https://source.org/anime/naruto/001/', null, {
+      media_type: 'anime',
+    });
+    const anime2Id = storage.upsertFilm('Bleach 001 VOSTFR', null, 'https://source.org/anime/bleach/001/', null, {
+      media_type: 'anime',
+    });
+
+    storage.saveLecteurs(filmId, [
+      {
+        nom_serveur: 'Serveur 1 · Vidzy',
+        fournisseur: 'Vidzy',
+        langue: 'VF',
+        url_iframe: 'https://vidzy.org/e/film1',
+        statut: 'actif',
+      },
+    ]);
+
+    // Anime 1 a déjà Sibnet + un MyTV (passé avec statut 'mort' par erreur -> doit être sauvé 'actif')
+    storage.saveLecteurs(anime1Id, [
+      {
+        nom_serveur: 'Serveur 1 · Sibnet',
+        fournisseur: 'Sibnet',
+        langue: 'VOSTFR',
+        url_iframe: 'https://video.sibnet.ru/shell.php?videoid=1',
+        statut: 'actif',
+      },
+      {
+        nom_serveur: 'Serveur 2 · MYTV',
+        fournisseur: 'MYTV',
+        langue: 'VOSTFR',
+        url_iframe: 'https://www.my.tv/embed/ep1',
+        statut: 'mort',
+      },
+    ]);
+
+    // Anime 2 n'a que Sendvid (pas encore de MyTV)
+    storage.saveLecteurs(anime2Id, [
+      {
+        nom_serveur: 'Serveur 1 · Sendvid',
+        fournisseur: 'Sendvid',
+        langue: 'VOSTFR',
+        url_iframe: 'https://sendvid.com/embed/ep2',
+        statut: 'actif',
+      },
+    ]);
+
+    // Simuler une ancienne base avec un MyTV marqué mort directement en SQL
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.prepare("UPDATE lecteurs SET statut = 'mort' WHERE url_iframe = ?").run('https://www.my.tv/embed/ep1');
+    rawDb.close();
+
+    const statsBefore = storage.getStats();
+    assert.equal(statsBefore.mytv_morts, 1);
+    assert.equal(statsBefore.mytv_actifs, 0);
+    assert.equal(storage.countExistingAnimes(false), 2);
+    assert.equal(storage.countExistingAnimes(true), 2);
+
+    const reactivated = storage.reactivateMyTvLecteursLocal();
+    assert.equal(reactivated.localReactivated, 1);
+
+    const statsAfterReactivate = storage.getStats();
+    assert.equal(statsAfterReactivate.mytv_actifs, 1);
+    assert.equal(statsAfterReactivate.mytv_morts, 0);
+    assert.equal(statsAfterReactivate.animes_avec_mytv, 1);
+    assert.equal(storage.countExistingAnimes(false), 2);
+    assert.equal(storage.countExistingAnimes(true), 1);
+
+    const missingAnimes = storage.getExistingAnimesBatch(true, 0, 10);
+    assert.equal(missingAnimes.length, 1);
+    assert.equal(missingAnimes[0].id, anime2Id);
+
+    // Intégrer uniquement MyTV sur anime2 sans toucher Sendvid
+    storage.saveLecteurs(anime2Id, [
+      {
+        nom_serveur: 'Serveur 3 · MYTV',
+        fournisseur: 'MYTV',
+        langue: 'VOSTFR',
+        url_iframe: 'https://www.my.tv/embed/ep2',
+        statut: 'actif',
+      },
+    ]);
+
+    const catalog = storage.queryCatalog({ mediaType: 'anime' });
+    const bleach = catalog.find((f) => f.id === anime2Id);
+    assert.ok(bleach);
+    assert.equal(bleach.lecteurs.length, 2);
+    assert.ok(bleach.lecteurs.some((l) => l.fournisseur === 'Sendvid' && l.statut === 'actif'));
+    assert.ok(bleach.lecteurs.some((l) => l.fournisseur === 'MYTV' && l.statut === 'actif'));
+    assert.equal(storage.countExistingAnimes(true), 0);
+
+    const autoCfg = storage.getAutopilotConfig();
+    assert.equal(autoCfg.mytv_focus_mode, true);
+    const updatedCfg = storage.updateAutopilotConfig({ mytv_focus_mode: false });
+    assert.equal(updatedCfg.mytv_focus_mode, false);
+  } finally {
+    if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
+    if (prevKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

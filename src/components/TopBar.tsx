@@ -91,7 +91,11 @@ export function TopBar({
                 : 'bg-blue-600 text-white hover:bg-blue-700'
             }`}
           >
-            {isBusy ? 'Arrêter le robot' : 'Lancer le robot'}
+            {isBusy
+              ? 'Arrêter le robot'
+              : robotStatus.autopilot.mytvFocusMode !== false
+                ? 'Lancer MyTV (Max)'
+                : 'Lancer le robot'}
           </button>
         </div>
       </div>

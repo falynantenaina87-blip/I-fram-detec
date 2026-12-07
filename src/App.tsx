@@ -26,6 +26,9 @@ const INITIAL_STATS: CatalogStats = {
   lecteurs_morts: 0,
   lecteurs_qualite_connue: 0,
   lecteurs_hd_ou_plus: 0,
+  mytv_actifs: 0,
+  mytv_morts: 0,
+  animes_avec_mytv: 0,
 };
 
 const INITIAL_CONFIG: RuntimeConfigStatus = {
@@ -69,6 +72,7 @@ const INITIAL_ROBOT_STATUS: RobotStatusSnapshot = {
     intervalMinutes: 360,
     runHealthCheck: true,
     runQualityCheck: true,
+    mytvFocusMode: true,
     engineMode: 'playwright',
     concurrency: 3,
     delayMinSec: 2,
@@ -457,6 +461,56 @@ export default function App() {
     }
   };
 
+  const handleStartMyTvAnime = async (onlyMissing: boolean) => {
+    const focusActive = robotStatus.autopilot.mytvFocusMode !== false;
+    const res = await postAction('/api/robots/mytv-anime/start', {
+      onlyMissing,
+      engineMode,
+      concurrency: focusActive ? 8 : concurrency,
+      delayMinSec: focusActive ? Math.min(delayMinSec, 0.15) : delayMinSec,
+      delayMaxSec: focusActive ? Math.min(delayMaxSec, 0.45) : delayMaxSec,
+      useMaxWorkers: focusActive,
+    });
+    if (res) {
+      setBanner({
+        kind: 'info',
+        message: onlyMissing
+          ? 'Robot MyTV Animés démarré (capacité max x8 ouvriers · animés sans MyTV).'
+          : 'Robot MyTV Animés démarré sur tous les animés existants (capacité max x8 ouvriers).',
+      });
+    }
+  };
+
+  const handleReactivateMyTv = async () => {
+    setBanner(null);
+    const res = await fetch('/api/robots/mytv-anime/reactivate', { method: 'POST' });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      result?: { localReactivated: number; supabaseReactivated: number };
+    };
+    await fetchConfigAndRobotStatus();
+    await fetchStatsOnly();
+    await checkSupabaseStatus();
+    if (activeTab === 'catalog') {
+      await fetchCatalog();
+    }
+    if (!res.ok || data.ok === false) {
+      setBanner({
+        kind: 'error',
+        message: data.error || 'Impossible de réactiver les liens MyTV.',
+      });
+      return;
+    }
+    const r = data.result;
+    setBanner({
+      kind: 'info',
+      message: r
+        ? `Lecteurs MyTV réactivés : ${r.localReactivated} en local SQLite, ${r.supabaseReactivated} sur Supabase.`
+        : 'Lecteurs MyTV réactivés.',
+    });
+  };
+
   const handlePurgeDeadLinks = async () => {
     setBanner(null);
     const res = await fetch('/api/catalog/purge-dead-links', { method: 'POST' });
@@ -496,6 +550,7 @@ export default function App() {
     interval_minutes?: number;
     run_health_check?: boolean;
     run_quality_check?: boolean;
+    mytv_focus_mode?: boolean;
     engine_mode?: 'playwright' | 'http';
     concurrency?: number;
     delay_min_sec?: number;
@@ -515,7 +570,10 @@ export default function App() {
     if (res) {
       setBanner({
         kind: 'info',
-        message: 'Cycle autonome complet lancé (Sitemap → Test 1 fiche → Extraction).',
+        message:
+          robotStatus.autopilot.mytvFocusMode !== false
+            ? 'Cycle Focus MyTV lancé (capacité max x8 ouvriers dédiés à MyTV).'
+            : 'Cycle autonome complet lancé (Sitemap → Test 1 fiche → Extraction).',
       });
     }
   };
@@ -595,6 +653,10 @@ export default function App() {
       return;
     }
     setActiveTab('robots');
+    if (robotStatus.autopilot.mytvFocusMode !== false) {
+      void handleStartMyTvAnime(true);
+      return;
+    }
     if (robotStatus.sitemapSummary.totalDiscovered > 0) {
       void handleStartBatch();
     } else {
@@ -686,6 +748,8 @@ export default function App() {
             onStopBatch={handleStopBatch}
             onStartHealthCheck={handleStartHealthCheck}
             onStartQualityCheck={handleStartQualityCheck}
+            onStartMyTvAnime={handleStartMyTvAnime}
+            onReactivateMyTv={handleReactivateMyTv}
             onPurgeDeadLinks={handlePurgeDeadLinks}
             onTestSingleMovie={handleTestSingleMovie}
             onUpdateAutopilot={handleUpdateAutopilot}

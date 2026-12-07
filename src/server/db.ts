@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   classifyAndNormalizeMedia,
   inferQualityFromLabels,
+  isMyTvPlayer,
   normalizeLanguage,
   normalizePlayerInfo,
   normalizeQuality,
@@ -68,6 +69,9 @@ export interface CatalogStats {
   lecteurs_morts: number;
   lecteurs_qualite_connue: number;
   lecteurs_hd_ou_plus: number;
+  mytv_actifs?: number;
+  mytv_morts?: number;
+  animes_avec_mytv?: number;
 }
 
 export interface SupabaseConnectionStatus {
@@ -87,6 +91,7 @@ export interface AutopilotConfigRecord {
   interval_minutes: number;
   run_health_check: boolean;
   run_quality_check: boolean;
+  mytv_focus_mode: boolean;
   engine_mode: 'playwright' | 'http';
   concurrency: number;
   delay_min_sec: number;
@@ -205,6 +210,7 @@ export class MovieStorage {
         interval_minutes INTEGER NOT NULL DEFAULT 360,
         run_health_check INTEGER NOT NULL DEFAULT 1,
         run_quality_check INTEGER NOT NULL DEFAULT 1,
+        mytv_focus_mode INTEGER NOT NULL DEFAULT 1,
         engine_mode TEXT NOT NULL DEFAULT 'playwright',
         concurrency INTEGER NOT NULL DEFAULT 3,
         delay_min_sec REAL NOT NULL DEFAULT 2,
@@ -294,6 +300,9 @@ export class MovieStorage {
     if (!autoCols.includes('run_quality_check')) {
       this.db.exec('ALTER TABLE autopilot_config ADD COLUMN run_quality_check INTEGER NOT NULL DEFAULT 1');
     }
+    if (!autoCols.includes('mytv_focus_mode')) {
+      this.db.exec('ALTER TABLE autopilot_config ADD COLUMN mytv_focus_mode INTEGER NOT NULL DEFAULT 1');
+    }
 
     const defaultEnabled = process.env.AUTO_PILOT_ENABLED === 'false' ? 0 : 1;
     const rawInterval = Number(process.env.AUTO_PILOT_INTERVAL_MINUTES || 360);
@@ -307,8 +316,8 @@ export class MovieStorage {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO autopilot_config (
-          id, enabled, interval_minutes, run_health_check, run_quality_check, engine_mode, concurrency, delay_min_sec, delay_max_sec
-        ) VALUES (1, ?, ?, 1, 1, ?, ?, ?, ?)`,
+          id, enabled, interval_minutes, run_health_check, run_quality_check, mytv_focus_mode, engine_mode, concurrency, delay_min_sec, delay_max_sec
+        ) VALUES (1, ?, ?, 1, 1, 1, ?, ?, ?, ?)`,
       )
       .run(defaultEnabled, defaultInterval, defaultEngine, defaultConcurrency, defaultDelayMin, defaultDelayMax);
 
@@ -316,6 +325,7 @@ export class MovieStorage {
       UPDATE autopilot_config
       SET run_quality_check = COALESCE(run_quality_check, 1),
           run_health_check = COALESCE(run_health_check, 1),
+          mytv_focus_mode = COALESCE(mytv_focus_mode, 1),
           concurrency = COALESCE(concurrency, 3)
       WHERE id = 1;
     `);
@@ -410,6 +420,160 @@ export class MovieStorage {
         )
         .run();
     }
+
+    // Restaure automatiquement les lecteurs MyTV déjà présents mais signalés morts à tort (publicités)
+    this.reactivateMyTvLecteursLocal();
+  }
+
+  private myTvSqlWhereClause(alias = 'l'): string {
+    return `(
+      LOWER(${alias}.fournisseur) LIKE '%mytv%'
+      OR LOWER(${alias}.fournisseur) LIKE '%my tv%'
+      OR LOWER(${alias}.fournisseur) LIKE '%my.tv%'
+      OR LOWER(${alias}.nom_serveur) LIKE '%mytv%'
+      OR LOWER(${alias}.nom_serveur) LIKE '%my tv%'
+      OR LOWER(${alias}.nom_serveur) LIKE '%my.tv%'
+      OR LOWER(${alias}.url_iframe) LIKE '%mytv%'
+      OR LOWER(${alias}.url_iframe) LIKE '%my.tv%'
+      OR LOWER(${alias}.url_iframe) LIKE '%voembed.net%'
+    )`;
+  }
+
+  reactivateMyTvLecteursLocal(): {
+    localReactivated: number;
+    reactivatedItems: Array<{
+      urlSource: string;
+      urlIframe: string;
+      statut: 'actif';
+      previousStatut: 'mort';
+    }>;
+  } {
+    const candidates = this.db
+      .prepare(
+        `SELECT l.id, l.url_iframe, l.fournisseur, l.nom_serveur, f.url_source
+         FROM lecteurs l
+         JOIN films f ON f.id = l.film_id
+         WHERE l.statut = 'mort' AND ${this.myTvSqlWhereClause('l')}`,
+      )
+      .all() as Array<{
+      id: number;
+      url_iframe: string;
+      fournisseur: string;
+      nom_serveur: string;
+      url_source: string;
+    }>;
+
+    const matched = candidates.filter((row) =>
+      isMyTvPlayer({
+        urlIframe: row.url_iframe,
+        fournisseur: row.fournisseur,
+        nomServeur: row.nom_serveur,
+      }),
+    );
+
+    if (matched.length === 0) {
+      return { localReactivated: 0, reactivatedItems: [] };
+    }
+
+    const now = this.nowIso();
+    const updateStmt = this.db.prepare(
+      "UPDATE lecteurs SET statut = 'actif', date_verification = ? WHERE id = ?",
+    );
+    this.db.exec('BEGIN');
+    try {
+      for (const row of matched) {
+        updateStmt.run(now, row.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return {
+      localReactivated: matched.length,
+      reactivatedItems: matched.map((row) => ({
+        urlSource: row.url_source,
+        urlIframe: row.url_iframe,
+        statut: 'actif' as const,
+        previousStatut: 'mort' as const,
+      })),
+    };
+  }
+
+  async reactivateMyTvLecteurs(): Promise<{
+    localReactivated: number;
+    supabaseReactivated: number;
+  }> {
+    const localRes = this.reactivateMyTvLecteursLocal();
+    let supabaseReactivated = 0;
+
+    if (this.isSupabaseConfigured()) {
+      if (localRes.reactivatedItems.length > 0) {
+        for (let i = 0; i < localRes.reactivatedItems.length; i += 25) {
+          await this.syncLecteurStatusesBatchToSupabase(
+            localRes.reactivatedItems.slice(i, i + 25),
+          );
+        }
+        supabaseReactivated += localRes.reactivatedItems.length;
+      }
+
+      // Réactiver aussi directement sur Supabase d'éventuels MyTV marqués morts non encore en base locale
+      try {
+        const nowIso = this.nowIso();
+        const orFilter =
+          '(fournisseur.ilike.*mytv*,fournisseur.ilike.*my tv*,fournisseur.ilike.*my.tv*,nom_serveur.ilike.*mytv*,nom_serveur.ilike.*my tv*,nom_serveur.ilike.*my.tv*,url_iframe.ilike.*mytv*,url_iframe.ilike.*my.tv*,url_iframe.ilike.*voembed.net*)';
+        for (let iter = 0; iter < 50; iter += 1) {
+          const resp = await fetch(
+            `${this.supabaseUrl}/rest/v1/lecteurs?select=id,fournisseur,nom_serveur,url_iframe&statut=eq.mort&or=${encodeURIComponent(
+              orFilter,
+            )}&limit=500`,
+            { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
+          );
+          if (!resp.ok) break;
+          const rows = (await resp.json().catch(() => [])) as Array<{
+            id: number;
+            fournisseur?: string | null;
+            nom_serveur?: string | null;
+            url_iframe?: string | null;
+          }>;
+          if (!Array.isArray(rows) || rows.length === 0) break;
+
+          const idsToReactivate = rows
+            .filter((r) =>
+              isMyTvPlayer({
+                urlIframe: r.url_iframe,
+                fournisseur: r.fournisseur,
+                nomServeur: r.nom_serveur,
+              }),
+            )
+            .map((r) => r.id)
+            .filter((id) => Number.isFinite(id));
+
+          if (idsToReactivate.length === 0) break;
+
+          const patchResp = await fetch(
+            `${this.supabaseUrl}/rest/v1/lecteurs?id=in.(${idsToReactivate.join(',')})`,
+            {
+              method: 'PATCH',
+              headers: this.supabaseHeaders(),
+              body: JSON.stringify({ statut: 'actif', date_verification: nowIso }),
+              signal: AbortSignal.timeout(20000),
+            },
+          );
+          if (!patchResp.ok) break;
+          supabaseReactivated += idsToReactivate.length;
+          if (rows.length < 500) break;
+        }
+      } catch {
+        // Non-bloquant
+      }
+    }
+
+    return {
+      localReactivated: localRes.localReactivated,
+      supabaseReactivated,
+    };
   }
 
   isSupabaseConfigured(): boolean {
@@ -602,7 +766,17 @@ export class MovieStorage {
             rawLabel: item.nom_serveur,
           }),
         ]);
-        const statut: 'actif' | 'mort' = item.statut === 'mort' ? 'mort' : 'actif';
+        const isMyTv = isMyTvPlayer({
+          urlIframe: cleanUrl,
+          fournisseur,
+          nomServeur: nom_serveur,
+          rawLabel: item.nom_serveur,
+        });
+        const statut: 'actif' | 'mort' = isMyTv
+          ? 'actif'
+          : item.statut === 'mort'
+            ? 'mort'
+            : 'actif';
 
         return {
           nom_serveur,
@@ -1126,7 +1300,16 @@ export class MovieStorage {
               }),
             ]);
 
-            const statut: 'actif' | 'mort' = l.statut === 'mort' ? 'mort' : 'actif';
+            const isMyTv = isMyTvPlayer({
+              urlIframe: cleanUrl,
+              fournisseur: fournisseur || 'Iframe',
+              nomServeur: nom_serveur,
+            });
+            const statut: 'actif' | 'mort' = isMyTv
+              ? 'actif'
+              : l.statut === 'mort'
+                ? 'mort'
+                : 'actif';
             lectUpsertStmt.run(
               localFilmId,
               nom_serveur,
@@ -1774,6 +1957,181 @@ export class MovieStorage {
     }
   }
 
+  async syncLecteursOnlyBatchToSupabase(
+    items: Array<{
+      film: FilmRecord;
+      lecteurs: PlayerUpsertInput[];
+    }>,
+  ): Promise<{ filmsMatched: number; lecteursSynced: number; errors: string[] }> {
+    if (!this.supabaseUrl || !this.supabaseKey || items.length === 0) {
+      return { filmsMatched: 0, lecteursSynced: 0, errors: [] };
+    }
+
+    const validItems = items.filter((i) => i.film?.url_source && i.lecteurs.length > 0);
+    if (validItems.length === 0) {
+      return { filmsMatched: 0, lecteursSynced: 0, errors: [] };
+    }
+
+    try {
+      const remoteIdByUrl = new Map<string, number>();
+      const uniqueUrls = Array.from(new Set(validItems.map((i) => i.film.url_source)));
+      for (let i = 0; i < uniqueUrls.length; i += 25) {
+        const slice = uniqueUrls.slice(i, i + 25);
+        const inList = slice.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
+        const lookupResp = await fetch(
+          `${this.supabaseUrl}/rest/v1/films?url_source=in.(${encodeURIComponent(inList)})&select=id,url_source`,
+          { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
+        ).catch(() => null);
+        if (lookupResp?.ok) {
+          const rows = (await lookupResp.json().catch(() => [])) as Array<{
+            id: number;
+            url_source: string;
+          }>;
+          for (const r of rows) {
+            if (r?.id && r?.url_source) {
+              remoteIdByUrl.set(r.url_source, r.id);
+            }
+          }
+        }
+      }
+
+      // Si certains animés locaux n'étaient pas encore sur Supabase, les insérer sans toucher ceux déjà présents
+      const missingItems = validItems.filter((i) => !remoteIdByUrl.has(i.film.url_source));
+      if (missingItems.length > 0) {
+        const missingRes = await this.syncFilmsBatchToSupabase(
+          missingItems.map((i) => ({
+            rawTitre: i.film.titre,
+            tmdbId: i.film.tmdb_id,
+            urlSource: i.film.url_source,
+            lastmod: i.film.lastmod,
+            lecteurs: i.lecteurs,
+            metadata: {
+              media_type: i.film.media_type,
+              titre_serie: i.film.titre_serie,
+              saison: i.film.saison,
+              episode: i.film.episode,
+              code_episode: i.film.code_episode,
+              annee: i.film.annee,
+              slug: i.film.slug,
+              cle_tri: i.film.cle_tri,
+            },
+          })),
+        );
+        const matchedItems = validItems.filter((i) => remoteIdByUrl.has(i.film.url_source));
+        if (matchedItems.length === 0) {
+          return {
+            filmsMatched: missingRes.filmsSynced,
+            lecteursSynced: missingRes.lecteursSynced,
+            errors: missingRes.errors,
+          };
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const includeQualite = this.supabaseSupportsQualite !== false;
+      const upsertMinimalHeaders = this.supabaseHeaders('resolution=merge-duplicates,return=minimal');
+      const lectPayload: Array<{
+        film_id: number;
+        nom_serveur: string;
+        fournisseur: string;
+        langue: string;
+        qualite?: VideoQuality;
+        url_iframe: string;
+        statut: 'actif' | 'mort';
+        date_verification: string;
+      }> = [];
+      const seenPair = new Set<string>();
+
+      for (const item of validItems) {
+        const remoteFilmId = remoteIdByUrl.get(item.film.url_source);
+        if (!remoteFilmId) continue;
+
+        for (const l of item.lecteurs) {
+          const np = normalizePlayerInfo({
+            rawServerLabel: l.nom_serveur,
+            urlIframe: l.url_iframe,
+          });
+          const nomServeur = l.nom_serveur.includes(' · ') ? l.nom_serveur : np.nom_serveur;
+          const fournisseur = l.fournisseur || np.fournisseur;
+          const pairKey = `${remoteFilmId}|${l.url_iframe}`;
+          if (seenPair.has(pairKey)) continue;
+          seenPair.add(pairKey);
+
+          const isMyTv = isMyTvPlayer({
+            urlIframe: l.url_iframe,
+            fournisseur,
+            nomServeur,
+          });
+          const qualite = pickBestQuality([
+            l.qualite,
+            inferQualityFromLabels({
+              nomServeur,
+              fournisseur,
+              urlIframe: l.url_iframe,
+              rawLabel: l.nom_serveur,
+            }),
+          ]);
+          lectPayload.push({
+            film_id: remoteFilmId,
+            nom_serveur: nomServeur,
+            fournisseur,
+            langue: l.langue !== 'Inconnue' ? normalizeLanguage(l.langue) : np.langue,
+            ...(includeQualite ? { qualite } : {}),
+            url_iframe: l.url_iframe,
+            statut: isMyTv ? 'actif' : l.statut,
+            date_verification: nowIso,
+          });
+        }
+      }
+
+      let lecteursSynced = 0;
+      const errors: string[] = [];
+      for (let i = 0; i < lectPayload.length; i += 500) {
+        let slice = lectPayload.slice(i, i + 500);
+        let resp = await fetch(`${this.supabaseUrl}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`, {
+          method: 'POST',
+          headers: upsertMinimalHeaders,
+          body: JSON.stringify(slice),
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!resp.ok && includeQualite) {
+          const errBody = await resp.text().catch(() => '');
+          if (this.isMissingQualiteColumnError(resp.status, errBody)) {
+            this.supabaseSupportsQualite = false;
+            slice = slice.map(({ qualite: _ignored, ...rest }) => rest);
+            resp = await fetch(`${this.supabaseUrl}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`, {
+              method: 'POST',
+              headers: upsertMinimalHeaders,
+              body: JSON.stringify(slice),
+              signal: AbortSignal.timeout(20000),
+            });
+          } else {
+            errors.push(`Supabase lecteurs MyTV HTTP ${resp.status} ${errBody.slice(0, 140)}`.trim());
+            continue;
+          }
+        }
+        if (!resp.ok) {
+          const errBody = await resp.text().catch(() => '');
+          errors.push(`Supabase lecteurs MyTV HTTP ${resp.status} ${errBody.slice(0, 140)}`.trim());
+        } else {
+          lecteursSynced += slice.length;
+        }
+      }
+
+      return {
+        filmsMatched: remoteIdByUrl.size,
+        lecteursSynced,
+        errors,
+      };
+    } catch (err) {
+      return {
+        filmsMatched: 0,
+        lecteursSynced: 0,
+        errors: [err instanceof Error ? err.message : 'Erreur réseau Supabase MyTV'],
+      };
+    }
+  }
+
   async syncAllLocalToSupabase(): Promise<{
     filmsSynced: number;
     lecteursSynced: number;
@@ -2046,6 +2404,26 @@ export class MovieStorage {
     const qualHdRow = this.db
       .prepare("SELECT COUNT(*) AS c FROM lecteurs WHERE statut = 'actif' AND qualite IN ('4K', '1080p', '720p')")
       .get() as { c: number };
+    const myTvActifsRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM lecteurs l WHERE l.statut = 'actif' AND ${this.myTvSqlWhereClause('l')}`,
+      )
+      .get() as { c: number };
+    const myTvMortsRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM lecteurs l WHERE l.statut = 'mort' AND ${this.myTvSqlWhereClause('l')}`,
+      )
+      .get() as { c: number };
+    const animesWithMyTvRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM films f
+         WHERE f.media_type = 'anime'
+           AND EXISTS (
+             SELECT 1 FROM lecteurs l
+             WHERE l.film_id = f.id AND l.statut = 'actif' AND ${this.myTvSqlWhereClause('l')}
+           )`,
+      )
+      .get() as { c: number };
 
     return {
       total_films: Number(filmsRow.c),
@@ -2057,7 +2435,52 @@ export class MovieStorage {
       lecteurs_morts: Number(deadRow.c),
       lecteurs_qualite_connue: Number(qualKnownRow.c),
       lecteurs_hd_ou_plus: Number(qualHdRow.c),
+      mytv_actifs: Number(myTvActifsRow.c),
+      mytv_morts: Number(myTvMortsRow.c),
+      animes_avec_mytv: Number(animesWithMyTvRow.c),
     };
+  }
+
+  countExistingAnimes(onlyMissingMyTv = false): number {
+    const missingClause = onlyMissingMyTv
+      ? `AND NOT EXISTS (
+           SELECT 1 FROM lecteurs l
+           WHERE l.film_id = f.id AND l.statut = 'actif' AND ${this.myTvSqlWhereClause('l')}
+         )`
+      : '';
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c
+         FROM films f
+         WHERE f.media_type = 'anime'
+           AND f.url_source NOT LIKE '%.example.test%'
+           ${missingClause}`,
+      )
+      .get() as { c: number };
+    return Number(row.c);
+  }
+
+  getExistingAnimesBatch(onlyMissingMyTv: boolean, afterId: number, limit: number): FilmRecord[] {
+    const safeLimit = Math.max(1, Math.min(1000, Math.round(limit)));
+    const missingClause = onlyMissingMyTv
+      ? `AND NOT EXISTS (
+           SELECT 1 FROM lecteurs l
+           WHERE l.film_id = f.id AND l.statut = 'actif' AND ${this.myTvSqlWhereClause('l')}
+         )`
+      : '';
+    const rows = this.db
+      .prepare(
+        `SELECT f.*
+         FROM films f
+         WHERE f.id > ?
+           AND f.media_type = 'anime'
+           AND f.url_source NOT LIKE '%.example.test%'
+           ${missingClause}
+         ORDER BY f.id ASC
+         LIMIT ?`,
+      )
+      .all(afterId, safeLimit);
+    return rows as unknown as FilmRecord[];
   }
 
   getDistinctLanguages(): string[] {
@@ -2825,6 +3248,7 @@ export class MovieStorage {
       interval_minutes: number;
       run_health_check: number;
       run_quality_check?: number | null;
+      mytv_focus_mode?: number | null;
       engine_mode: string;
       concurrency: number | null;
       delay_min_sec: number;
@@ -2843,6 +3267,7 @@ export class MovieStorage {
       interval_minutes: Number(row.interval_minutes) || 360,
       run_health_check: Boolean(row.run_health_check),
       run_quality_check: row.run_quality_check == null ? true : Boolean(row.run_quality_check),
+      mytv_focus_mode: row.mytv_focus_mode == null ? true : Boolean(row.mytv_focus_mode),
       engine_mode: row.engine_mode === 'http' ? 'http' : 'playwright',
       concurrency,
       delay_min_sec: Number.isFinite(rawMin) && rawMin >= 0 ? rawMin : 2,
@@ -2875,6 +3300,14 @@ export class MovieStorage {
         : curr.run_quality_check
           ? 1
           : 0;
+    const mytvFocusMode =
+      partial.mytv_focus_mode !== undefined
+        ? partial.mytv_focus_mode
+          ? 1
+          : 0
+        : curr.mytv_focus_mode
+          ? 1
+          : 0;
     const engineMode =
       partial.engine_mode === 'http' || partial.engine_mode === 'playwright'
         ? partial.engine_mode
@@ -2897,7 +3330,7 @@ export class MovieStorage {
     this.db
       .prepare(
         `UPDATE autopilot_config
-         SET enabled = ?, interval_minutes = ?, run_health_check = ?, run_quality_check = ?,
+         SET enabled = ?, interval_minutes = ?, run_health_check = ?, run_quality_check = ?, mytv_focus_mode = ?,
              engine_mode = ?, concurrency = ?, delay_min_sec = ?, delay_max_sec = ?,
              last_run_at = ?, next_run_at = ?
          WHERE id = 1`,
@@ -2907,6 +3340,7 @@ export class MovieStorage {
         interval,
         runHealthCheck,
         runQualityCheck,
+        mytvFocusMode,
         engineMode,
         concurrency,
         delayMin,
