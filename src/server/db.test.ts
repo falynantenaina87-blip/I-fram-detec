@@ -870,3 +870,138 @@ test('MyTV players are always kept active, reactivated if previously marked dead
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('SQL-only sitemap helpers match getUrlLastmodMap parity and support keyset streaming', () => {
+  return withTempStorage((storage) => {
+    storage.clearAll();
+
+    const upToDateUrl = 'https://source.example.test/anime/a-ok/';
+    const staleLastmodUrl = 'https://source.example.test/anime/b-stale/';
+    const emptyShellUrl = 'https://source.example.test/anime/c-empty/';
+    const unseenUrl = 'https://source.example.test/anime/d-new/';
+
+    const okId = storage.upsertFilm('Anime A', null, upToDateUrl, '2026-12-06T10:00:00Z');
+    storage.saveLecteurs(okId, [
+      { nom_serveur: 'Serveur 1 · Vidzy', langue: 'VOSTFR', url_iframe: 'https://cdn.example.test/a1', statut: 'actif' },
+    ]);
+
+    const staleId = storage.upsertFilm('Anime B', null, staleLastmodUrl, '2026-12-05T10:00:00Z');
+    storage.saveLecteurs(staleId, [
+      { nom_serveur: 'Serveur 1 · Vidzy', langue: 'VOSTFR', url_iframe: 'https://cdn.example.test/b1', statut: 'actif' },
+    ]);
+
+    storage.upsertFilm('Anime C Empty', null, emptyShellUrl, '2026-12-06T10:00:00Z');
+
+    storage.saveDiscoveredSitemap(
+      [
+        { url: upToDateUrl, lastmod: '2026-12-06T10:00:00Z' },
+        { url: staleLastmodUrl, lastmod: '2026-12-07T10:00:00Z' },
+        { url: emptyShellUrl, lastmod: '2026-12-06T10:00:00Z' },
+        { url: unseenUrl, lastmod: null },
+      ],
+      3,
+      '2026-12-07T01:00:00.000Z',
+    );
+
+    const summary = storage.getDiscoveredSitemapSummary();
+    assert.equal(summary.totalDiscovered, 4);
+    assert.equal(summary.subSitemapsCount, 3);
+    assert.equal(summary.lastDiscoveredAt, '2026-12-07T01:00:00.000Z');
+
+    const slice = storage.getDiscoveredSitemapSlice(1, 2);
+    assert.deepEqual(
+      slice.map((s) => s.url),
+      [staleLastmodUrl, emptyShellUrl],
+    );
+
+    // Parité avec getUrlLastmodMap sur epoch passé
+    const pastEpoch = '2020-01-01T00:00:00.000Z';
+    assert.equal(storage.countPendingSitemapUpdates(pastEpoch), 3);
+
+    // Streaming keyset batch (limite 2 -> 2 pages)
+    const batch1 = storage.getPendingSitemapBatch(null, 2, false, pastEpoch);
+    assert.deepEqual(
+      batch1.map((s) => s.url),
+      [staleLastmodUrl, emptyShellUrl],
+    );
+    const batch2 = storage.getPendingSitemapBatch(batch1[batch1.length - 1].url, 2, false, pastEpoch);
+    assert.deepEqual(
+      batch2.map((s) => s.url),
+      [unseenUrl],
+    );
+
+    // forceRescan doit retourner toutes les 4 fiches
+    const fullBatch = storage.getPendingSitemapBatch(null, 10, true, pastEpoch);
+    assert.equal(fullBatch.length, 4);
+
+    // Échantillons preflight
+    const samples = storage.getPendingSitemapSamples(false, pastEpoch, 3);
+    assert.deepEqual(
+      samples.map((s) => s.url),
+      [staleLastmodUrl, emptyShellUrl],
+    );
+
+    // Avec un epoch futur, même Anime A redevient en attente
+    const futureEpoch = new Date(Date.now() + 60_000).toISOString();
+    assert.equal(storage.countPendingSitemapUpdates(futureEpoch), 4);
+  });
+});
+
+test('hydrateFromSupabase skips re-downloading sitemap_entries when local meta and count match', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mediaindex-hydrate-skip-'));
+  const dbPath = path.join(dir, 'hydrate.db');
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://mock-supabase.example.test';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requestedUrls.push(url);
+    if (url.includes('/rest/v1/sitemap_meta')) {
+      return new Response(
+        JSON.stringify([{ sub_sitemaps_count: 2, last_discovered_at: '2026-12-07T02:00:00.000Z' }]),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/rest/v1/sitemap_entries?select=url&limit=1')) {
+      return new Response('[{"url":"https://a.test/1"}]', {
+        status: 200,
+        headers: { 'content-range': '0-0/2' },
+      });
+    }
+    if (url.includes('/rest/v1/sitemap_entries')) {
+      throw new Error('Ne doit pas re-télécharger les lignes sitemap_entries quand le cache correspond');
+    }
+    return new Response('[]', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const storage = new MovieStorage(dbPath);
+    storage.saveDiscoveredSitemap(
+      [
+        { url: 'https://source.example.test/1/', lastmod: null },
+        { url: 'https://source.example.test/2/', lastmod: null },
+      ],
+      2,
+      '2026-12-07T02:00:00.000Z',
+    );
+
+    const res = await storage.hydrateFromSupabase();
+    assert.equal(res.hydrated, true);
+    assert.equal(storage.getDiscoveredSitemapSummary().totalDiscovered, 2);
+    assert.ok(requestedUrls.some((u) => u.includes('sitemap_meta')));
+    assert.ok(!requestedUrls.some((u) => u.includes('order=url.asc')));
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

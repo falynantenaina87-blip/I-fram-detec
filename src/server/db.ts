@@ -356,24 +356,31 @@ export class MovieStorage {
             code_episode = ?, annee = ?, slug = ?, cle_tri = ?
         WHERE id = ?
       `);
-      for (const row of unnormalizedFilms) {
-        const norm = classifyAndNormalizeMedia({
-          rawTitle: row.titre,
-          url: row.url_source,
-          yearHint: row.annee,
-        });
-        updateFilmStmt.run(
-          norm.media_type,
-          norm.titre,
-          norm.titre_serie,
-          norm.saison,
-          norm.episode,
-          norm.code_episode,
-          norm.annee,
-          norm.slug,
-          norm.cle_tri,
-          row.id,
-        );
+      this.db.exec('BEGIN');
+      try {
+        for (const row of unnormalizedFilms) {
+          const norm = classifyAndNormalizeMedia({
+            rawTitle: row.titre,
+            url: row.url_source,
+            yearHint: row.annee,
+          });
+          updateFilmStmt.run(
+            norm.media_type,
+            norm.titre,
+            norm.titre_serie,
+            norm.saison,
+            norm.episode,
+            norm.code_episode,
+            norm.annee,
+            norm.slug,
+            norm.cle_tri,
+            row.id,
+          );
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
       }
     }
 
@@ -386,13 +393,20 @@ export class MovieStorage {
       const updateLectStmt = this.db.prepare(`
         UPDATE lecteurs SET nom_serveur = ?, fournisseur = ?, langue = ? WHERE id = ?
       `);
-      for (const l of unnormalizedLects) {
-        const normP = normalizePlayerInfo({
-          rawServerLabel: l.nom_serveur,
-          urlIframe: l.url_iframe,
-        });
-        const lang = l.langue && l.langue !== 'Inconnue' ? normalizeLanguage(l.langue) : normP.langue;
-        updateLectStmt.run(normP.nom_serveur, normP.fournisseur, lang, l.id);
+      this.db.exec('BEGIN');
+      try {
+        for (const l of unnormalizedLects) {
+          const normP = normalizePlayerInfo({
+            rawServerLabel: l.nom_serveur,
+            urlIframe: l.url_iframe,
+          });
+          const lang = l.langue && l.langue !== 'Inconnue' ? normalizeLanguage(l.langue) : normP.langue;
+          updateLectStmt.run(normP.nom_serveur, normP.fournisseur, lang, l.id);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
       }
     }
 
@@ -1048,6 +1062,10 @@ export class MovieStorage {
     const pageSize = 1000;
     const maxPages = 2000; // jusqu'à 2 000 000 lignes sans accumulation en RAM
     const now = this.nowIso();
+    const yieldToEventLoop = (): Promise<void> =>
+      new Promise((resolve) => {
+        setImmediate(resolve);
+      });
 
     this.hydrationActive = true;
     this.hydrationPhase = 'films';
@@ -1215,6 +1233,7 @@ export class MovieStorage {
           break;
         }
         lastFilmRemoteId = tailFilm.id;
+        await yieldToEventLoop();
       }
 
       this.checkpointWal();
@@ -1337,74 +1356,109 @@ export class MovieStorage {
           break;
         }
         lastLecteurRemoteId = tailLecteur.id;
+        await yieldToEventLoop();
       }
 
+      // Libérer immédiatement la map films (peut contenir 100k+ entrées) avant la phase sitemap
+      remoteToLocalFilmId.clear();
       this.checkpointWal();
       this.hydrationPhase = 'sitemap';
-      // Restauration optionnelle du cache sitemap depuis Supabase (si les tables existent)
+      // Restauration optionnelle du cache sitemap depuis Supabase en streaming pur (0 rétention V8)
       try {
-        const metaResp = await fetch(
-          `${this.supabaseUrl}/rest/v1/sitemap_meta?id=eq.1&select=sub_sitemaps_count,last_discovered_at&limit=1`,
-          { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
-        );
-        if (metaResp.ok) {
+        const [metaResp, smCountResp] = await Promise.all([
+          fetch(
+            `${this.supabaseUrl}/rest/v1/sitemap_meta?id=eq.1&select=sub_sitemaps_count,last_discovered_at&limit=1`,
+            { headers: this.supabaseHeaders(), signal: AbortSignal.timeout(15000) },
+          ).catch(() => null),
+          fetch(`${this.supabaseUrl}/rest/v1/sitemap_entries?select=url&limit=1`, {
+            headers: { ...this.supabaseHeaders(), Prefer: 'count=exact', Range: '0-0' },
+            signal: AbortSignal.timeout(15000),
+          }).catch(() => null),
+        ]);
+
+        if (metaResp?.ok) {
           const metaRows = (await metaResp.json().catch(() => [])) as Array<{
             sub_sitemaps_count?: number;
             last_discovered_at?: string | null;
           }>;
           const meta = metaRows[0];
-          let restoredSitemaps = 0;
-          const upsertSmStmt = this.db.prepare(
-            'INSERT OR REPLACE INTO sitemap_entries (url, lastmod) VALUES (?, ?)',
-          );
+          const remoteSitemapCount = smCountResp?.ok ? this.parseExactCount(smCountResp) : 0;
+          const localSummary = this.getDiscoveredSitemapSummary();
+          const alreadyFreshLocally =
+            Boolean(meta) &&
+            localSummary.totalDiscovered > 0 &&
+            localSummary.lastDiscoveredAt === (meta?.last_discovered_at ?? null) &&
+            (remoteSitemapCount === 0 || localSummary.totalDiscovered === remoteSitemapCount);
 
-          let lastSitemapUrl: string | null = null;
-          for (let page = 0; page < maxPages; page += 1) {
-            const filterPart = lastSitemapUrl ? `url=gt.${encodeURIComponent(lastSitemapUrl)}&` : '';
-            let smResp: Response | null = null;
-            try {
-              smResp = await fetchSupabasePageWithRetry(
-                `${this.supabaseUrl}/rest/v1/sitemap_entries?${filterPart}select=url,lastmod&order=url.asc&limit=${pageSize}`,
+          if (!alreadyFreshLocally) {
+            if (remoteSitemapCount > 0) {
+              this.hydrationTotal = Math.max(
+                this.hydrationTotal,
+                hydratedFilms + savedLecteurs + remoteSitemapCount,
               );
-            } catch {
-              break;
+              this.hydrationTracker.setTotal(this.hydrationTotal);
             }
-            const smBatch = (await smResp.json().catch(() => [])) as Array<{
-              url: string;
-              lastmod: string | null;
-            }>;
-            if (!Array.isArray(smBatch) || smBatch.length === 0) break;
 
-            if (page === 0) {
-              this.db.exec('DELETE FROM sitemap_entries;');
-            }
-            this.db.exec('BEGIN');
-            try {
-              for (const entry of smBatch) {
-                if (!entry.url) continue;
-                upsertSmStmt.run(entry.url, entry.lastmod ?? null);
-                restoredSitemaps += 1;
+            let restoredSitemaps = 0;
+            const upsertSmStmt = this.db.prepare(
+              'INSERT OR REPLACE INTO sitemap_entries (url, lastmod) VALUES (?, ?)',
+            );
+
+            let lastSitemapUrl: string | null = null;
+            for (let page = 0; page < maxPages; page += 1) {
+              const filterPart = lastSitemapUrl ? `url=gt.${encodeURIComponent(lastSitemapUrl)}&` : '';
+              let smResp: Response | null = null;
+              try {
+                smResp = await fetchSupabasePageWithRetry(
+                  `${this.supabaseUrl}/rest/v1/sitemap_entries?${filterPart}select=url,lastmod&order=url.asc&limit=${pageSize}`,
+                );
+              } catch {
+                break;
               }
-              this.db.exec('COMMIT');
-            } catch (innerErr) {
-              this.db.exec('ROLLBACK');
-              throw innerErr;
-            }
-            const tailSm = smBatch[smBatch.length - 1];
-            if (smBatch.length < pageSize || !tailSm?.url) break;
-            lastSitemapUrl = tailSm.url;
-          }
+              const smBatch = (await smResp.json().catch(() => [])) as Array<{
+                url: string;
+                lastmod: string | null;
+              }>;
+              if (!Array.isArray(smBatch) || smBatch.length === 0) break;
 
-          if (restoredSitemaps > 0 && meta) {
-            this.db
-              .prepare(
-                `INSERT INTO sitemap_meta (id, sub_sitemaps_count, last_discovered_at)
-                 VALUES (1, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET
-                   sub_sitemaps_count = excluded.sub_sitemaps_count,
-                   last_discovered_at = excluded.last_discovered_at`,
-              )
-              .run(Number(meta.sub_sitemaps_count) || 0, meta.last_discovered_at ?? null);
+              if (page === 0) {
+                this.db.exec('DELETE FROM sitemap_entries;');
+              }
+              this.db.exec('BEGIN');
+              try {
+                for (const entry of smBatch) {
+                  if (!entry.url) continue;
+                  upsertSmStmt.run(entry.url, entry.lastmod ?? null);
+                  restoredSitemaps += 1;
+                }
+                this.db.exec('COMMIT');
+              } catch (innerErr) {
+                this.db.exec('ROLLBACK');
+                throw innerErr;
+              }
+
+              this.hydrationCurrent = hydratedFilms + savedLecteurs + restoredSitemaps;
+              this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
+              this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
+
+              const tailSm = smBatch[smBatch.length - 1];
+              if (smBatch.length < pageSize || !tailSm?.url) break;
+              lastSitemapUrl = tailSm.url;
+              await yieldToEventLoop();
+            }
+
+            if (restoredSitemaps > 0 && meta) {
+              this.db
+                .prepare(
+                  `INSERT INTO sitemap_meta (id, sub_sitemaps_count, last_discovered_at)
+                   VALUES (1, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     sub_sitemaps_count = excluded.sub_sitemaps_count,
+                     last_discovered_at = excluded.last_discovered_at`,
+                )
+                .run(Number(meta.sub_sitemaps_count) || 0, meta.last_discovered_at ?? null);
+            }
+            this.checkpointWal();
           }
         }
       } catch {
@@ -3488,6 +3542,255 @@ export class MovieStorage {
     };
   }
 
+  getDiscoveredSitemapSummary(): {
+    totalDiscovered: number;
+    subSitemapsCount: number;
+    lastDiscoveredAt: string | null;
+  } {
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM sitemap_entries')
+      .get() as { cnt: number } | undefined;
+    const meta = this.db
+      .prepare('SELECT sub_sitemaps_count, last_discovered_at FROM sitemap_meta WHERE id = 1')
+      .get() as { sub_sitemaps_count: number; last_discovered_at: string | null } | undefined;
+    const totalDiscovered = Number(countRow?.cnt || 0);
+    return {
+      totalDiscovered,
+      subSitemapsCount: totalDiscovered > 0 ? Number(meta?.sub_sitemaps_count || 1) : 0,
+      lastDiscoveredAt: meta?.last_discovered_at ?? null,
+    };
+  }
+
+  getDiscoveredSitemapSlice(offset: number, limit: number): SitemapEntry[] {
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const safeLimit = Math.max(1, Math.min(5000, Math.floor(limit)));
+    const rows = this.db
+      .prepare('SELECT url, lastmod FROM sitemap_entries ORDER BY url ASC LIMIT ? OFFSET ?')
+      .all(safeLimit, safeOffset) as Array<{ url: string; lastmod: string | null }>;
+    return rows.map((r) => ({ url: r.url, lastmod: r.lastmod ?? null }));
+  }
+
+  private normalizeVerifiedAfterIso(verifiedAfterIso?: string | null): string | null {
+    if (!verifiedAfterIso) return null;
+    const ms = parseUtcTimestampMs(verifiedAfterIso);
+    if (ms === null) return null;
+    return new Date(ms).toISOString();
+  }
+
+  countPendingSitemapUpdates(verifiedAfterIso?: string | null): number {
+    const cutoffIso = this.normalizeVerifiedAfterIso(verifiedAfterIso);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM sitemap_entries s
+         LEFT JOIN films f ON f.url_source = s.url
+         WHERE f.id IS NULL
+            OR NOT EXISTS (
+              SELECT 1
+              FROM lecteurs l
+              WHERE l.film_id = f.id
+                AND (? IS NULL OR julianday(l.date_verification) >= julianday(?))
+            )
+            OR (s.lastmod IS NOT NULL AND s.lastmod != '' AND (f.lastmod IS NULL OR f.lastmod != s.lastmod))`,
+      )
+      .get(cutoffIso, cutoffIso) as { cnt: number } | undefined;
+    return Number(row?.cnt || 0);
+  }
+
+  getPendingSitemapBatch(
+    afterUrl: string | null,
+    limit: number,
+    forceRescan: boolean,
+    verifiedAfterIso?: string | null,
+  ): SitemapEntry[] {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    if (forceRescan) {
+      const rows = (afterUrl
+        ? this.db
+            .prepare('SELECT url, lastmod FROM sitemap_entries WHERE url > ? ORDER BY url ASC LIMIT ?')
+            .all(afterUrl, safeLimit)
+        : this.db
+            .prepare('SELECT url, lastmod FROM sitemap_entries ORDER BY url ASC LIMIT ?')
+            .all(safeLimit)) as Array<{ url: string; lastmod: string | null }>;
+      return rows.map((r) => ({ url: r.url, lastmod: r.lastmod ?? null }));
+    }
+
+    const cutoffIso = this.normalizeVerifiedAfterIso(verifiedAfterIso);
+    const sql = afterUrl
+      ? `SELECT s.url, s.lastmod
+         FROM sitemap_entries s
+         LEFT JOIN films f ON f.url_source = s.url
+         WHERE s.url > ?
+           AND (
+             f.id IS NULL
+             OR NOT EXISTS (
+               SELECT 1
+               FROM lecteurs l
+               WHERE l.film_id = f.id
+                 AND (? IS NULL OR julianday(l.date_verification) >= julianday(?))
+             )
+             OR (s.lastmod IS NOT NULL AND s.lastmod != '' AND (f.lastmod IS NULL OR f.lastmod != s.lastmod))
+           )
+         ORDER BY s.url ASC
+         LIMIT ?`
+      : `SELECT s.url, s.lastmod
+         FROM sitemap_entries s
+         LEFT JOIN films f ON f.url_source = s.url
+         WHERE (
+           f.id IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM lecteurs l
+             WHERE l.film_id = f.id
+               AND (? IS NULL OR julianday(l.date_verification) >= julianday(?))
+           )
+           OR (s.lastmod IS NOT NULL AND s.lastmod != '' AND (f.lastmod IS NULL OR f.lastmod != s.lastmod))
+         )
+         ORDER BY s.url ASC
+         LIMIT ?`;
+
+    const rows = (afterUrl
+      ? this.db.prepare(sql).all(afterUrl, cutoffIso, cutoffIso, safeLimit)
+      : this.db.prepare(sql).all(cutoffIso, cutoffIso, safeLimit)) as Array<{
+      url: string;
+      lastmod: string | null;
+    }>;
+    return rows.map((r) => ({ url: r.url, lastmod: r.lastmod ?? null }));
+  }
+
+  getPendingSitemapSamples(
+    forceRescan: boolean,
+    verifiedAfterIso: string | null | undefined,
+    totalPending: number,
+  ): SitemapEntry[] {
+    if (totalPending <= 0) return [];
+    const offsets = Array.from(
+      new Set([0, Math.min(1, totalPending - 1), Math.floor(totalPending / 2)]),
+    );
+    const cutoffIso = this.normalizeVerifiedAfterIso(verifiedAfterIso);
+    const stmt = forceRescan
+      ? this.db.prepare('SELECT url, lastmod FROM sitemap_entries ORDER BY url ASC LIMIT 1 OFFSET ?')
+      : this.db.prepare(
+          `SELECT s.url, s.lastmod
+           FROM sitemap_entries s
+           LEFT JOIN films f ON f.url_source = s.url
+           WHERE (
+             f.id IS NULL
+             OR NOT EXISTS (
+               SELECT 1
+               FROM lecteurs l
+               WHERE l.film_id = f.id
+                 AND (? IS NULL OR julianday(l.date_verification) >= julianday(?))
+             )
+             OR (s.lastmod IS NOT NULL AND s.lastmod != '' AND (f.lastmod IS NULL OR f.lastmod != s.lastmod))
+           )
+           ORDER BY s.url ASC
+           LIMIT 1 OFFSET ?`,
+        );
+
+    const results: SitemapEntry[] = [];
+    for (const off of offsets) {
+      const row = (forceRescan ? stmt.get(off) : stmt.get(cutoffIso, cutoffIso, off)) as
+        | { url: string; lastmod: string | null }
+        | undefined;
+      if (row) {
+        results.push({ url: row.url, lastmod: row.lastmod ?? null });
+      }
+    }
+    return results;
+  }
+
+  async syncLocalSitemapToSupabase(
+    subSitemapsCount: number,
+    lastDiscoveredAt: string | null,
+  ): Promise<{ synced: boolean; count: number; missingTable?: boolean; error?: string }> {
+    if (!this.supabaseUrl || !this.supabaseKey) {
+      return { synced: false, count: 0 };
+    }
+    try {
+      const upsertHeaders = this.supabaseHeaders('resolution=merge-duplicates,return=minimal');
+      const chunkSize = 1000;
+      let syncedCount = 0;
+      let lastUrl: string | null = null;
+      const firstStmt = this.db.prepare(
+        'SELECT url, lastmod FROM sitemap_entries ORDER BY url ASC LIMIT ?',
+      );
+      const nextStmt = this.db.prepare(
+        'SELECT url, lastmod FROM sitemap_entries WHERE url > ? ORDER BY url ASC LIMIT ?',
+      );
+
+      while (true) {
+        const rows = (lastUrl ? nextStmt.all(lastUrl, chunkSize) : firstStmt.all(chunkSize)) as Array<{
+          url: string;
+          lastmod: string | null;
+        }>;
+        if (rows.length === 0) break;
+
+        const slice = rows.map((e) => ({
+          url: e.url,
+          lastmod: e.lastmod ?? null,
+        }));
+        let resp: Response | null = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          resp = await fetch(`${this.supabaseUrl}/rest/v1/sitemap_entries?on_conflict=url`, {
+            method: 'POST',
+            headers: upsertHeaders,
+            body: JSON.stringify(slice),
+            signal: AbortSignal.timeout(25000),
+          }).catch(() => null);
+          if (resp?.ok) break;
+          if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
+        }
+        if (!resp || !resp.ok) {
+          const body = resp ? await resp.text().catch(() => '') : '';
+          const status = resp?.status ?? 0;
+          const missingTable = status === 404 || body.includes('PGRST205');
+          return {
+            synced: false,
+            count: syncedCount,
+            missingTable,
+            error: `Supabase sitemap_entries HTTP ${status || 'Network'}`,
+          };
+        }
+        syncedCount += slice.length;
+        lastUrl = rows[rows.length - 1].url;
+        if (rows.length < chunkSize) break;
+        await new Promise((r) => setImmediate(r));
+      }
+
+      const metaResp = await fetch(`${this.supabaseUrl}/rest/v1/sitemap_meta?on_conflict=id`, {
+        method: 'POST',
+        headers: upsertHeaders,
+        body: JSON.stringify([
+          {
+            id: 1,
+            sub_sitemaps_count: Math.max(0, Math.round(subSitemapsCount)),
+            last_discovered_at: lastDiscoveredAt,
+          },
+        ]),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!metaResp.ok) {
+        const body = await metaResp.text().catch(() => '');
+        const missingTable = metaResp.status === 404 || body.includes('PGRST205');
+        return {
+          synced: false,
+          count: syncedCount,
+          missingTable,
+          error: `Supabase sitemap_meta HTTP ${metaResp.status}`,
+        };
+      }
+
+      return { synced: true, count: syncedCount };
+    } catch (err) {
+      return {
+        synced: false,
+        count: 0,
+        error: err instanceof Error ? err.message : 'Erreur réseau Supabase sitemap',
+      };
+    }
+  }
+
   async syncSitemapToSupabase(
     entries: SitemapEntry[],
     subSitemapsCount: number,
@@ -3528,6 +3831,7 @@ export class MovieStorage {
           };
         }
         syncedCount += slice.length;
+        await new Promise((r) => setImmediate(r));
       }
 
       const metaResp = await fetch(`${this.supabaseUrl}/rest/v1/sitemap_meta?on_conflict=id`, {

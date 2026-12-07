@@ -10,7 +10,7 @@ services:
       - key: NODE_ENV
         value: production
       - key: NODE_OPTIONS
-        value: --max-old-space-size=220
+        value: --max-old-space-size=280
       - key: SOURCE_BASE_URL
         sync: false
       - key: SOURCE_COOKIE

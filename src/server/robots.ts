@@ -203,7 +203,7 @@ export function detectChromiumExecutable(): string | undefined {
 
 export class RobotOrchestrator {
   private db: MovieStorage;
-  private discoveredEntries: SitemapEntry[] = [];
+  private totalDiscoveredCount = 0;
   private activeRobot: RobotStatusSnapshot['activeRobot'] = 'idle';
   private status: RobotStatusSnapshot['status'] = 'idle';
   private current = 0;
@@ -239,21 +239,24 @@ export class RobotOrchestrator {
   }
 
   reloadSitemapFromStorage(silent = false): number {
-    const saved = this.db.loadDiscoveredSitemap();
-    if (saved.entries.length > 0) {
-      this.discoveredEntries = saved.entries.sort((a, b) =>
-        a.url.localeCompare(b.url, 'fr', { numeric: true }),
-      );
-      this.subSitemapsCount = saved.subSitemapsCount || 1;
-      this.lastDiscoveredAt = saved.lastDiscoveredAt;
+    const summary = this.db.getDiscoveredSitemapSummary();
+    this.totalDiscoveredCount = summary.totalDiscovered;
+    if (summary.totalDiscovered > 0) {
+      this.subSitemapsCount = summary.subSitemapsCount || 1;
+      this.lastDiscoveredAt = summary.lastDiscoveredAt;
       this.recomputePendingUpdateCount();
       if (!silent) {
         this.addLog(
-          `Cache Sitemap restauré : ${this.discoveredEntries.length} fiche(s) prête(s) pour reprise.`,
+          `Cache Sitemap restauré : ${this.totalDiscoveredCount} fiche(s) prête(s) pour reprise.`,
         );
       }
+    } else {
+      this.subSitemapsCount = 0;
+      this.lastDiscoveredAt = null;
+      this.cachedPendingUpdateCount = 0;
+      this.cachedPendingCheckedAt = Date.now();
     }
-    return this.discoveredEntries.length;
+    return this.totalDiscoveredCount;
   }
 
   getDiscoveredSitemapPayload(): {
@@ -261,11 +264,7 @@ export class RobotOrchestrator {
     lastDiscoveredAt: string | null;
     entries: SitemapEntry[];
   } {
-    return {
-      subSitemapsCount: this.subSitemapsCount,
-      lastDiscoveredAt: this.lastDiscoveredAt,
-      entries: [...this.discoveredEntries],
-    };
+    return this.db.loadDiscoveredSitemap();
   }
 
   getDiscoveredSitemapExportMeta(): {
@@ -273,15 +272,16 @@ export class RobotOrchestrator {
     lastDiscoveredAt: string | null;
     totalEntries: number;
   } {
+    const summary = this.db.getDiscoveredSitemapSummary();
     return {
-      subSitemapsCount: this.subSitemapsCount,
-      lastDiscoveredAt: this.lastDiscoveredAt,
-      totalEntries: this.discoveredEntries.length,
+      subSitemapsCount: summary.subSitemapsCount,
+      lastDiscoveredAt: summary.lastDiscoveredAt,
+      totalEntries: summary.totalDiscovered,
     };
   }
 
   getDiscoveredSitemapSlice(offset: number, limit: number): SitemapEntry[] {
-    return this.discoveredEntries.slice(offset, offset + limit);
+    return this.db.getDiscoveredSitemapSlice(offset, limit);
   }
 
   async importSitemapEntries(input: {
@@ -312,22 +312,21 @@ export class RobotOrchestrator {
       throw new Error('Aucune URL valide trouvée dans le fichier Sitemap JSON.');
     }
 
-    cleaned.sort((a, b) => a.url.localeCompare(b.url, 'fr', { numeric: true }));
-    this.discoveredEntries = cleaned;
+    cleaned.sort((a, b) => (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
+    this.totalDiscoveredCount = cleaned.length;
     this.subSitemapsCount =
       Number.isFinite(Number(input.subSitemapsCount)) && Number(input.subSitemapsCount) > 0
         ? Math.round(Number(input.subSitemapsCount))
         : 1;
     this.lastDiscoveredAt = input.lastDiscoveredAt || new Date().toISOString();
-    this.db.saveDiscoveredSitemap(this.discoveredEntries, this.subSitemapsCount, this.lastDiscoveredAt);
+    this.db.saveDiscoveredSitemap(cleaned, this.subSitemapsCount, this.lastDiscoveredAt);
     this.recomputePendingUpdateCount();
     this.addLog(
-      `Sitemap importé et sauvegardé : ${this.discoveredEntries.length} fiche(s) (${this.cachedPendingUpdateCount} restante(s) à extraire).`,
+      `Sitemap importé et sauvegardé : ${this.totalDiscoveredCount} fiche(s) (${this.cachedPendingUpdateCount} restante(s) à extraire).`,
     );
 
     if (this.db.isSupabaseConfigured()) {
-      void this.db.syncSitemapToSupabase(
-        this.discoveredEntries,
+      void this.db.syncLocalSitemapToSupabase(
         this.subSitemapsCount,
         this.lastDiscoveredAt,
       );
@@ -448,19 +447,12 @@ export class RobotOrchestrator {
   }
 
   private recomputePendingUpdateCount(): number {
-    if (this.discoveredEntries.length === 0) {
+    if (this.totalDiscoveredCount === 0) {
       this.cachedPendingUpdateCount = 0;
       this.cachedPendingCheckedAt = Date.now();
       return 0;
     }
-    const knownLastmod = this.db.getUrlLastmodMap(REANALYZE_DEPLOY_EPOCH_ISO);
-    let pendingUpdateCount = 0;
-    for (const entry of this.discoveredEntries) {
-      const storedLastmod = knownLastmod.get(entry.url);
-      if (storedLastmod === undefined || (entry.lastmod && storedLastmod !== entry.lastmod)) {
-        pendingUpdateCount += 1;
-      }
-    }
+    const pendingUpdateCount = this.db.countPendingSitemapUpdates(REANALYZE_DEPLOY_EPOCH_ISO);
     this.cachedPendingUpdateCount = pendingUpdateCount;
     this.cachedPendingCheckedAt = Date.now();
     return pendingUpdateCount;
@@ -469,7 +461,7 @@ export class RobotOrchestrator {
   getStatusSnapshot(): RobotStatusSnapshot {
     const nowMs = Date.now();
     const pendingUpdateCount =
-      this.discoveredEntries.length === 0
+      this.totalDiscoveredCount === 0
         ? 0
         : nowMs - this.cachedPendingCheckedAt > 5000
           ? this.recomputePendingUpdateCount()
@@ -504,7 +496,7 @@ export class RobotOrchestrator {
       supabaseSyncProgress: this.db.getSupabaseSyncProgress(),
       sitemapSummary: {
         subSitemapsCount: this.subSitemapsCount,
-        totalDiscovered: this.discoveredEntries.length,
+        totalDiscovered: this.totalDiscoveredCount,
         pendingUpdateCount,
         lastDiscoveredAt: this.lastDiscoveredAt,
       },
@@ -1074,21 +1066,21 @@ export class RobotOrchestrator {
         return true;
       });
 
-      this.discoveredEntries = allEntries.sort((a, b) =>
-        a.url.localeCompare(b.url, 'fr', { numeric: true }),
+      const sortedEntries = allEntries.sort((a, b) =>
+        a.url < b.url ? -1 : a.url > b.url ? 1 : 0,
       );
+      this.totalDiscoveredCount = sortedEntries.length;
       this.lastDiscoveredAt = new Date().toISOString();
-      this.db.saveDiscoveredSitemap(this.discoveredEntries, this.subSitemapsCount, this.lastDiscoveredAt);
+      this.db.saveDiscoveredSitemap(sortedEntries, this.subSitemapsCount, this.lastDiscoveredAt);
       this.recomputePendingUpdateCount();
       this.status = 'completed';
       this.activeRobot = 'idle';
       this.workersActive = 0;
       this.currentUrl = '';
       this.progressTracker.finish();
-      this.addLog(`Découverte terminée : ${allEntries.length} fiches (films/séries/animés) recensées et sauvegardées.`);
+      this.addLog(`Découverte terminée : ${this.totalDiscoveredCount} fiches (films/séries/animés) recensées et sauvegardées.`);
       if (this.db.isSupabaseConfigured()) {
-        const syncRes = await this.db.syncSitemapToSupabase(
-          this.discoveredEntries,
+        const syncRes = await this.db.syncLocalSitemapToSupabase(
           this.subSitemapsCount,
           this.lastDiscoveredAt,
         );
@@ -2520,7 +2512,7 @@ export class RobotOrchestrator {
     if (this.status === 'running' || this.status === 'paused') {
       throw new Error('Un robot est déjà actif.');
     }
-    if (this.discoveredEntries.length === 0) {
+    if (this.totalDiscoveredCount === 0) {
       throw new Error('Aucun film découvert. Lancez d’abord le Robot Sitemap XML.');
     }
 
@@ -2529,7 +2521,7 @@ export class RobotOrchestrator {
     this.pauseRequested = false;
     this.stopRequested = false;
     this.current = 0;
-    this.total = this.discoveredEntries.length;
+    this.total = this.totalDiscoveredCount;
     this.skipped = 0;
     this.errors = 0;
     this.playersSaved = 0;
@@ -2540,7 +2532,9 @@ export class RobotOrchestrator {
   }
 
   private async runBatchLoop(options: BatchScrapeOptions): Promise<{ preflightOk: boolean }> {
-    const entries = [...this.discoveredEntries];
+    const summary = this.db.getDiscoveredSitemapSummary();
+    this.totalDiscoveredCount = summary.totalDiscovered;
+    const totalEntries = summary.totalDiscovered;
     const usePlaywright =
       options.engineMode === 'playwright' && Boolean(detectChromiumExecutable());
     const workerCount = normalizeWorkerConcurrency(
@@ -2554,7 +2548,7 @@ export class RobotOrchestrator {
     this.pauseRequested = false;
     this.stopRequested = false;
     this.current = 0;
-    this.total = entries.length;
+    this.total = totalEntries;
     this.skipped = 0;
     this.errors = 0;
     this.playersSaved = 0;
@@ -2567,25 +2561,13 @@ export class RobotOrchestrator {
       options.minVerifiedAfterIso !== undefined
         ? options.minVerifiedAfterIso
         : REANALYZE_DEPLOY_EPOCH_ISO;
-    const knownLastmod = this.db.getUrlLastmodMap(minVerifiedAfterIso);
-    const pendingEntries: SitemapEntry[] = [];
-    for (const entry of entries) {
-      if (options.forceRescan) {
-        pendingEntries.push(entry);
-        continue;
-      }
-      const storedLastmod = knownLastmod.get(entry.url);
-      const entryNeedsUpdate =
-        storedLastmod === undefined || Boolean(entry.lastmod && storedLastmod !== entry.lastmod);
-      if (entryNeedsUpdate) {
-        pendingEntries.push(entry);
-      } else {
-        this.skipped += 1;
-      }
-    }
+    const pendingCount = options.forceRescan
+      ? totalEntries
+      : this.db.countPendingSitemapUpdates(minVerifiedAfterIso);
+    this.skipped = Math.max(0, totalEntries - pendingCount);
     this.current = this.skipped;
 
-    if (pendingEntries.length === 0) {
+    if (pendingCount === 0) {
       this.progressTracker.start(0, 'fiches');
       this.status = 'completed';
       this.workersActive = 0;
@@ -2594,15 +2576,14 @@ export class RobotOrchestrator {
       return { preflightOk: true };
     }
 
-    this.progressTracker.start(pendingEntries.length, 'fiches');
+    this.progressTracker.start(pendingCount, 'fiches');
     this.addLog(
       `Robot Extracteur + Renfort x${workerCount} démarré (${
         usePlaywright ? 'Auto-Hybride HTTP d’abord + Playwright 1 onglet' : 'HTTP/API Rapide'
-      }) : ${pendingEntries.length} fiche(s) à traiter (${this.skipped} déjà à jour).`,
+      }) : ${pendingCount} fiche(s) à traiter (${this.skipped} déjà à jour).`,
     );
 
     let preflightOk = true;
-    let cursor = 0;
     let completedInRun = 0;
     let consecutiveBlocks = 0;
 
@@ -2838,28 +2819,28 @@ export class RobotOrchestrator {
       };
     };
 
-    const preflightSkippedIndices = new Set<number>();
+    const preflightSkippedUrls = new Set<string>();
 
     try {
       // 1. Test initial robuste (jusqu'à 3 fiches échantillons) afin qu'une seule page vide/404 ne bloque pas tout le catalogue
       if (runPreflight) {
-        const candidateIndices = Array.from(
-          new Set([
-            0,
-            Math.min(1, pendingEntries.length - 1),
-            Math.floor(pendingEntries.length / 2),
-          ]),
+        const sampleEntries = this.db.getPendingSitemapSamples(
+          Boolean(options.forceRescan),
+          minVerifiedAfterIso,
+          pendingCount,
         );
 
         let verifiedPreflight = false;
-        let lastDiag = diagnosePreflightFailure({ playersCount: 0, url: pendingEntries[0].url });
+        let lastDiag = diagnosePreflightFailure({
+          playersCount: 0,
+          url: sampleEntries[0]?.url || '',
+        });
 
-        for (const sampleIdx of candidateIndices) {
+        for (const sampleEntry of sampleEntries) {
           if (this.stopRequested) break;
-          const sampleEntry = pendingEntries[sampleIdx];
-          preflightSkippedIndices.add(sampleIdx);
+          preflightSkippedUrls.add(sampleEntry.url);
           this.currentUrl = sampleEntry.url;
-          this.addLog(`Test automatique initial (${preflightSkippedIndices.size}/${candidateIndices.length}) : ${sampleEntry.url}`);
+          this.addLog(`Test automatique initial (${preflightSkippedUrls.size}/${sampleEntries.length}) : ${sampleEntry.url}`);
 
           try {
             const extracted = await extractSmart(sampleEntry.url);
@@ -2868,7 +2849,7 @@ export class RobotOrchestrator {
               this.errors += 1;
               completedInRun += 1;
               this.current = this.skipped + completedInRun;
-              this.progressTracker.update(completedInRun, pendingEntries.length);
+              this.progressTracker.update(completedInRun, pendingCount);
               lastDiag = diagnosePreflightFailure({ playersCount: 0, url: sampleEntry.url });
               this.addLog(`  ↳ 0 lecteur sur l'échantillon ${sampleEntry.url} — essai de l'échantillon suivant.`);
               continue;
@@ -2905,7 +2886,7 @@ export class RobotOrchestrator {
               return { preflightOk: false };
             }
 
-            const remaining = Math.max(0, pendingEntries.length - preflightSkippedIndices.size);
+            const remaining = Math.max(0, pendingCount - preflightSkippedUrls.size);
             const msg =
               remaining > 0
                 ? `« ${extracted.titre} » extrait avec ${savedCount} lecteur(s). Renfort x${workerCount} activé sur ${remaining} fiche(s) restante(s).`
@@ -2934,7 +2915,7 @@ export class RobotOrchestrator {
               : '';
             completedInRun += 1;
             this.current = this.skipped + completedInRun;
-            this.progressTracker.update(completedInRun, pendingEntries.length);
+            this.progressTracker.update(completedInRun, pendingCount);
             this.addLog(`[${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`);
             verifiedPreflight = true;
             break;
@@ -2942,7 +2923,7 @@ export class RobotOrchestrator {
             this.errors += 1;
             completedInRun += 1;
             this.current = this.skipped + completedInRun;
-            this.progressTracker.update(completedInRun, pendingEntries.length);
+            this.progressTracker.update(completedInRun, pendingCount);
             const errMsg = (err instanceof Error ? err.message : 'Échec').slice(0, 220);
             lastDiag = diagnosePreflightFailure({ errorMessage: errMsg, url: sampleEntry.url });
             if (lastDiag.code !== 'NOT_FOUND') {
@@ -2972,9 +2953,10 @@ export class RobotOrchestrator {
         }
 
         if (!verifiedPreflight) {
+          const fallbackUrl = sampleEntries[0]?.url || '';
           this.preflightResult = {
             ok: false,
-            url: pendingEntries[0].url,
+            url: fallbackUrl,
             playersCount: 0,
             title: lastDiag.title,
             message: lastDiag.message,
@@ -2987,7 +2969,7 @@ export class RobotOrchestrator {
             title: lastDiag.title,
             message: lastDiag.message,
             actionHint: lastDiag.actionHint,
-            testedUrl: pendingEntries[0].url,
+            testedUrl: fallbackUrl,
             playersFound: 0,
           });
           this.status = 'error';
@@ -2995,11 +2977,52 @@ export class RobotOrchestrator {
         }
       }
 
-      // 2. Exécution parallèle avec Robot Renfort HTTP-first (x1..x8) + Playwright 1 onglet uniquement sur besoin JS
-      const remainingEntriesCount = Math.max(0, pendingEntries.length - cursor);
+      // 2. Exécution parallèle en streaming keyset SQLite avec Robot Renfort HTTP-first (x1..x8) + Playwright 1 onglet
+      const remainingEntriesCount = Math.max(0, pendingCount - preflightSkippedUrls.size);
       if (remainingEntriesCount > 0 && !this.stopRequested) {
         const activePoolSize = Math.max(1, Math.min(workerCount, remainingEntriesCount));
         this.workersActive = activePoolSize;
+
+        const DB_BATCH_SIZE = 200;
+        let chunkBuffer: SitemapEntry[] = [];
+        let chunkIdx = 0;
+        let lastFetchedUrl: string | null = null;
+        let hasMoreChunks = true;
+        let dispatchedCount = preflightSkippedUrls.size;
+
+        const pullNextPendingEntry = (): { entry: SitemapEntry; orderIdx: number } | null => {
+          while (true) {
+            while (chunkIdx < chunkBuffer.length) {
+              const candidate = chunkBuffer[chunkIdx];
+              chunkIdx += 1;
+              if (preflightSkippedUrls.has(candidate.url)) {
+                continue;
+              }
+              dispatchedCount += 1;
+              return { entry: candidate, orderIdx: dispatchedCount };
+            }
+            if (!hasMoreChunks) {
+              return null;
+            }
+            const nextChunk = this.db.getPendingSitemapBatch(
+              lastFetchedUrl,
+              DB_BATCH_SIZE,
+              Boolean(options.forceRescan),
+              minVerifiedAfterIso,
+            );
+            if (nextChunk.length === 0) {
+              hasMoreChunks = false;
+              chunkBuffer = [];
+              return null;
+            }
+            chunkBuffer = nextChunk;
+            chunkIdx = 0;
+            lastFetchedUrl = nextChunk[nextChunk.length - 1].url;
+            if (nextChunk.length < DB_BATCH_SIZE) {
+              hasMoreChunks = false;
+            }
+          }
+        };
 
         const runWorker = async (workerId: number): Promise<void> => {
           while (!this.stopRequested) {
@@ -3011,22 +3034,15 @@ export class RobotOrchestrator {
               this.status = 'stopped';
               break;
             }
-            while (cursor < pendingEntries.length && preflightSkippedIndices.has(cursor)) {
-              cursor += 1;
-            }
-            while (cursor < pendingEntries.length && preflightSkippedIndices.has(cursor)) {
-              cursor += 1;
-            }
-            if (cursor >= pendingEntries.length) {
+
+            const pulled = pullNextPendingEntry();
+            if (!pulled) {
               break;
             }
 
-            const idx = cursor;
-            cursor += 1;
-            const entry = pendingEntries[idx];
-
+            const { entry, orderIdx } = pulled;
             this.status = 'running';
-            this.current = this.skipped + idx + 1;
+            this.current = Math.min(this.total, this.skipped + orderIdx);
             this.currentUrl = entry.url;
 
             try {
@@ -3036,7 +3052,7 @@ export class RobotOrchestrator {
               if (extracted.lecteurs.length === 0) {
                 this.errors += 1;
                 completedInRun += 1;
-                this.progressTracker.update(completedInRun, pendingEntries.length);
+                this.progressTracker.update(completedInRun, pendingCount);
                 this.addLog(
                   `[Ouvrier ${workerId} · ${this.current}/${this.total}] ${extracted.titre} — 0 lecteur trouvé (non sauvegardée, à réessayer)`,
                 );
@@ -3047,7 +3063,7 @@ export class RobotOrchestrator {
               const syncSuffix = this.db.isSupabaseConfigured() ? ' · Batch Supabase' : '';
 
               completedInRun += 1;
-              this.progressTracker.update(completedInRun, pendingEntries.length);
+              this.progressTracker.update(completedInRun, pendingCount);
               this.addLog(
                 `[Ouvrier ${workerId} · ${this.current}/${this.total}] ${extracted.titre} — ${savedCount} lecteur(s)${syncSuffix}`,
               );
@@ -3059,7 +3075,7 @@ export class RobotOrchestrator {
             } catch (err) {
               this.errors += 1;
               completedInRun += 1;
-              this.progressTracker.update(completedInRun, pendingEntries.length);
+              this.progressTracker.update(completedInRun, pendingCount);
               const errMsg = (err instanceof Error ? err.message : 'Échec').slice(0, 220);
               this.addLog(
                 `Erreur [Ouvrier ${workerId} · ${this.current}/${this.total}] ${entry.url} : ${errMsg}`,
@@ -3084,7 +3100,7 @@ export class RobotOrchestrator {
               }
             }
 
-            if (cursor < pendingEntries.length && !this.stopRequested) {
+            if ((hasMoreChunks || chunkIdx < chunkBuffer.length) && !this.stopRequested) {
               const minMs = Math.max(0, options.delayMinSec) * 1000;
               const maxMs = Math.max(minMs, options.delayMaxSec * 1000);
               if (maxMs > 5) {
@@ -4140,13 +4156,13 @@ export class RobotOrchestrator {
         !forceFullReanalysis &&
         !needsPostDeploySitemaps &&
         trigger === 'startup' &&
-        this.discoveredEntries.length > 0 &&
+        this.totalDiscoveredCount > 0 &&
         Number.isFinite(cacheAgeMs) &&
         cacheAgeMs < 24 * 60 * 60 * 1000;
 
       if (canReuseStartupCache) {
         this.addLog(
-          `Cache Sitemap conservé au démarrage (${this.discoveredEntries.length} fiches) — reprise directe sans re-scanner les sitemaps XML.`,
+          `Cache Sitemap conservé au démarrage (${this.totalDiscoveredCount} fiches) — reprise directe sans re-scanner les sitemaps XML.`,
         );
       } else {
         if (needsPostDeploySitemaps && !forceFullReanalysis) {
@@ -4180,13 +4196,9 @@ export class RobotOrchestrator {
         }
       }
 
-      const knownLastmod = this.db.getUrlLastmodMap(REANALYZE_DEPLOY_EPOCH_ISO);
       const pendingCount = forceFullReanalysis
-        ? this.discoveredEntries.length
-        : this.discoveredEntries.filter((e) => {
-            const storedLastmod = knownLastmod.get(e.url);
-            return storedLastmod === undefined || Boolean(e.lastmod && storedLastmod !== e.lastmod);
-          }).length;
+        ? this.totalDiscoveredCount
+        : this.db.countPendingSitemapUpdates(REANALYZE_DEPLOY_EPOCH_ISO);
 
       // Étape 2 : Test auto sur échantillon + extraction des fiches en attente
       if (pendingCount === 0) {
@@ -4194,7 +4206,7 @@ export class RobotOrchestrator {
           ok: true,
           playersCount: this.db.getStats().total_lecteurs,
           title: 'Catalogue déjà à jour',
-          message: `${this.discoveredEntries.length} fiche(s) vérifiée(s) dans le sitemap, aucune nouvelle mise à jour détectée.`,
+          message: `${this.totalDiscoveredCount} fiche(s) vérifiée(s) dans le sitemap, aucune nouvelle mise à jour détectée.`,
           testedAt: new Date().toISOString(),
         };
         if (trigger === 'manual') {
@@ -4202,7 +4214,7 @@ export class RobotOrchestrator {
             level: 'info',
             stage: 'autopilot',
             title: 'Catalogue déjà à jour',
-            message: `${this.discoveredEntries.length} fiche(s) contrôlée(s), aucune nouvelle fiche à extraire.`,
+            message: `${this.totalDiscoveredCount} fiche(s) contrôlée(s), aucune nouvelle fiche à extraire.`,
             sendWebhook: false,
           });
         }
