@@ -288,6 +288,18 @@ export default function App() {
     }
   }, [activeTab, fetchCatalog]);
 
+  const fetchRobotStatusOnly = useCallback(async () => {
+    try {
+      const robotRes = await fetch('/api/robots/status');
+      if (robotRes.ok) {
+        const snap = (await robotRes.json()) as RobotStatusSnapshot;
+        setRobotStatus(snap);
+      }
+    } catch {
+      // Ignore transient polling hiccup
+    }
+  }, []);
+
   // Polling temps réel léger pendant exécution (évite de re-télécharger tout le catalogue chaque seconde)
   const prevRunningRef = useRef(false);
   useEffect(() => {
@@ -300,6 +312,7 @@ export default function App() {
     if (!active) {
       if (prevRunningRef.current) {
         prevRunningRef.current = false;
+        void fetchConfigAndRobotStatus();
         void fetchStatsOnly();
         if (activeTab === 'catalog') {
           void fetchCatalog();
@@ -311,8 +324,12 @@ export default function App() {
     const onlyHydrating = Boolean(robotStatus.hydrating) && !robotBusy;
     const pollIntervalMs = onlyHydrating ? 3000 : 1500;
     const timer = window.setInterval(() => {
+      if (onlyHydrating) {
+        void fetchRobotStatusOnly();
+        return;
+      }
       void fetchConfigAndRobotStatus();
-      if (activeTab === 'catalog' && !onlyHydrating) {
+      if (activeTab === 'catalog') {
         void fetchCatalog();
       } else {
         void fetchStatsOnly();
@@ -325,6 +342,7 @@ export default function App() {
     robotStatus.hydrating,
     supabaseSyncing,
     activeTab,
+    fetchRobotStatusOnly,
     fetchConfigAndRobotStatus,
     fetchStatsOnly,
     fetchCatalog,

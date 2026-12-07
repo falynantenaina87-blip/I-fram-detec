@@ -30,7 +30,8 @@ async function startServer(): Promise<void> {
   const app = express();
   const storage = new MovieStorage();
   const orchestrator = new RobotOrchestrator(storage);
-  let hydratingFromSupabase = storage.isSupabaseConfigured();
+  const skipInitialHydration = process.env.SKIP_INITIAL_HYDRATION === 'true';
+  let hydratingFromSupabase = storage.isSupabaseConfigured() && !skipInitialHydration;
   if (hydratingFromSupabase) {
     orchestrator.setHydrating(true);
   }
@@ -640,7 +641,7 @@ async function startServer(): Promise<void> {
   httpServer.keepAliveTimeout = 120_000;
   httpServer.headersTimeout = 125_000;
 
-  if (storage.isSupabaseConfigured()) {
+  if (storage.isSupabaseConfigured() && !skipInitialHydration) {
     orchestrator.logSystemNotice('Synchronisation initiale depuis Supabase en arrière-plan...');
     void storage
       .hydrateFromSupabase()
@@ -671,6 +672,11 @@ async function startServer(): Promise<void> {
         orchestrator.startAutopilotTimer();
       });
   } else {
+    if (skipInitialHydration && storage.isSupabaseConfigured()) {
+      orchestrator.logSystemNotice(
+        'Hydratation initiale ignorée (SKIP_INITIAL_HYDRATION=true) — démarrage immédiat.',
+      );
+    }
     storage.purgeEmptyFilmsLocal(true);
     orchestrator.setHydrating(false);
     orchestrator.startAutopilotTimer();
