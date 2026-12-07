@@ -5,7 +5,7 @@ import path from 'node:path';
 import { MovieStorage } from './src/server/db.ts';
 import { RobotOrchestrator } from './src/server/robots.ts';
 
-const PORT = process.env.RENDER && process.env.PORT ? Number(process.env.PORT) : 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
 process.on('unhandledRejection', (reason) => {
