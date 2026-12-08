@@ -1069,16 +1069,30 @@ export class MovieStorage {
       return { hydrated: false, films: 0, lecteurs: 0 };
     }
     const isRender = Boolean(process.env.RENDER);
-    const pageSize = isRender ? 200 : 1000;
-    const maxPages = 10000; // jusqu'à 2 000 000+ lignes sans accumulation en RAM
+    const pageSize = isRender ? 150 : 1000;
+    const maxPages = 15000; // jusqu'à 2 000 000+ lignes sans accumulation en RAM
     const now = this.nowIso();
+    const runGcIfAvailable = () => {
+      const gcFn = (globalThis as { gc?: () => void }).gc;
+      if (typeof gcFn === 'function') gcFn();
+    };
+    const isRenderRssCritical = (): boolean => {
+      if (!isRender) return false;
+      const rss = process.memoryUsage().rss;
+      if (rss > 250 * 1024 * 1024) {
+        this.checkpointWal(true);
+        runGcIfAvailable();
+        return process.memoryUsage().rss > 380 * 1024 * 1024;
+      }
+      return false;
+    };
     const yieldBetweenPages = async (pageIndex: number): Promise<void> => {
       if (isRender) {
-        if ((pageIndex + 1) % 5 === 0) {
-          const gcFn = (globalThis as { gc?: () => void }).gc;
-          if (typeof gcFn === 'function') gcFn();
+        if ((pageIndex + 1) % 3 === 0) {
+          runGcIfAvailable();
         }
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        const highMem = process.memoryUsage().rss > 230 * 1024 * 1024;
+        await new Promise((resolve) => setTimeout(resolve, highMem ? 60 : 15));
       } else {
         await new Promise((resolve) => setImmediate(resolve));
       }
@@ -1303,8 +1317,12 @@ export class MovieStorage {
           this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
           this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
-          if ((page + 1) % 10 === 0) {
+          if ((page + 1) % 5 === 0) {
             this.checkpointWal(isRender);
+          }
+
+          if (isRenderRssCritical()) {
+            break;
           }
 
           if (count < pageSize || tailId === null) {
@@ -1447,8 +1465,12 @@ export class MovieStorage {
           this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
           this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
-          if ((page + 1) % 10 === 0) {
+          if ((page + 1) % 5 === 0) {
             this.checkpointWal(isRender);
+          }
+
+          if (isRenderRssCritical()) {
+            break;
           }
 
           if (count < pageSize || tailId === null) {
@@ -1552,8 +1574,12 @@ export class MovieStorage {
               this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
               this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
-              if ((page + 1) % 10 === 0) {
+              if ((page + 1) % 5 === 0) {
                 this.checkpointWal(isRender);
+              }
+
+              if (isRenderRssCritical()) {
+                break;
               }
 
               if (count < pageSize || !tailUrl) break;
