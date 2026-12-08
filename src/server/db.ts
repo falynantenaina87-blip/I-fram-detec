@@ -337,9 +337,12 @@ export class MovieStorage {
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_films_media_type ON films(media_type);
+      CREATE INDEX IF NOT EXISTS idx_films_media_type_id ON films(media_type, id);
       CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON films(cle_tri);
       CREATE INDEX IF NOT EXISTS idx_films_sort_key_id ON films(COALESCE(cle_tri, titre), id);
       CREATE INDEX IF NOT EXISTS idx_lecteurs_qualite ON lecteurs(qualite);
+      CREATE INDEX IF NOT EXISTS idx_lecteurs_film_statut ON lecteurs(film_id, statut);
+      CREATE INDEX IF NOT EXISTS idx_lecteurs_film_verif ON lecteurs(film_id, date_verification);
     `);
 
     // Backfill normalisé des fiches existantes sans cle_tri / slug, avec ancien padding 3 chiffres, ou titres pollués SEO
@@ -1064,12 +1067,12 @@ export class MovieStorage {
     };
   }
 
-  async hydrateFromSupabase(): Promise<{ hydrated: boolean; films: number; lecteurs: number; error?: string }> {
+  async hydrateFromSupabase(): Promise<{ hydrated: boolean; films: number; lecteurs: number; partial?: boolean; error?: string }> {
     if (!this.supabaseUrl || !this.supabaseKey) {
       return { hydrated: false, films: 0, lecteurs: 0 };
     }
     const isRender = Boolean(process.env.RENDER);
-    const pageSize = isRender ? 150 : 1000;
+    const pageSize = isRender ? 500 : 1000;
     const maxPages = 15000; // jusqu'à 2 000 000+ lignes sans accumulation en RAM
     const now = this.nowIso();
     const runGcIfAvailable = () => {
@@ -1079,23 +1082,18 @@ export class MovieStorage {
     const isRenderRssCritical = (): boolean => {
       if (!isRender) return false;
       const rss = process.memoryUsage().rss;
-      if (rss > 250 * 1024 * 1024) {
+      if (rss > 280 * 1024 * 1024) {
         this.checkpointWal(true);
         runGcIfAvailable();
-        return process.memoryUsage().rss > 380 * 1024 * 1024;
+        return process.memoryUsage().rss > 390 * 1024 * 1024;
       }
       return false;
     };
     const yieldBetweenPages = async (pageIndex: number): Promise<void> => {
-      if (isRender) {
-        if ((pageIndex + 1) % 3 === 0) {
-          runGcIfAvailable();
-        }
-        const highMem = process.memoryUsage().rss > 230 * 1024 * 1024;
-        await new Promise((resolve) => setTimeout(resolve, highMem ? 60 : 15));
-      } else {
-        await new Promise((resolve) => setImmediate(resolve));
+      if (isRender && (pageIndex + 1) % 10 === 0 && process.memoryUsage().rss > 200 * 1024 * 1024) {
+        runGcIfAvailable();
       }
+      await new Promise((resolve) => setImmediate(resolve));
     };
 
     this.hydrationActive = true;
@@ -1169,6 +1167,7 @@ export class MovieStorage {
 
       let hydratedFilms = 0;
       let savedLecteurs = 0;
+      let partial = false;
 
       if (canSkipCatalogHydration) {
         hydratedFilms = localFilmsCount;
@@ -1317,11 +1316,12 @@ export class MovieStorage {
           this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
           this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
-          if ((page + 1) % 5 === 0) {
+          if ((page + 1) % 25 === 0) {
             this.checkpointWal(isRender);
           }
 
           if (isRenderRssCritical()) {
+            partial = true;
             break;
           }
 
@@ -1465,11 +1465,12 @@ export class MovieStorage {
           this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
           this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
-          if ((page + 1) % 5 === 0) {
+          if ((page + 1) % 25 === 0) {
             this.checkpointWal(isRender);
           }
 
           if (isRenderRssCritical()) {
+            partial = true;
             break;
           }
 
@@ -1574,11 +1575,12 @@ export class MovieStorage {
               this.hydrationTotal = Math.max(this.hydrationTotal, this.hydrationCurrent);
               this.hydrationTracker.update(this.hydrationCurrent, this.hydrationTotal);
 
-              if ((page + 1) % 5 === 0) {
+              if ((page + 1) % 25 === 0) {
                 this.checkpointWal(isRender);
               }
 
               if (isRenderRssCritical()) {
+                partial = true;
                 break;
               }
 
@@ -1607,7 +1609,7 @@ export class MovieStorage {
         // Optionnel : ne bloque jamais l'hydratation films/lecteurs si sitemap_entries n'est pas encore créé
       }
 
-      return { hydrated: true, films: hydratedFilms, lecteurs: savedLecteurs };
+      return { hydrated: true, films: hydratedFilms, lecteurs: savedLecteurs, partial };
     } catch (err) {
       return {
         hydrated: false,
@@ -2674,7 +2676,13 @@ export class MovieStorage {
       animes_avec_mytv: Number(animesWithMyTvRow.c || 0),
     };
 
-    const ttlMs = this.hydrationActive ? 15000 : this.syncActive ? 5000 : 1200;
+    const ttlMs = this.hydrationActive
+      ? 15000
+      : process.env.RENDER
+        ? 8000
+        : this.syncActive
+          ? 5000
+          : 1200;
     this.statsCache = { value: result, expiresAt: nowMs + ttlMs };
     return result;
   }

@@ -647,17 +647,21 @@ async function startServer(): Promise<void> {
       .hydrateFromSupabase()
       .then((hydration) => {
         if (hydration.hydrated) {
-          const msg = `Supabase hydraté en streaming : ${hydration.films} fiches, ${hydration.lecteurs} lecteurs.`;
+          const msg = hydration.partial
+            ? `Supabase partiellement restauré (limite RAM Render) : ${hydration.films} fiches, ${hydration.lecteurs} lecteurs.`
+            : `Supabase hydraté en streaming : ${hydration.films} fiches, ${hydration.lecteurs} lecteurs.`;
           console.log(msg);
           orchestrator.logSystemNotice(msg);
 
-          const emptyUrls = storage.listEmptyFilmUrls(true);
-          if (emptyUrls.length > 0) {
-            const purgedLocal = storage.purgeEmptyFilmsLocal(true);
-            orchestrator.logSystemNotice(
-              `Nettoyage auto : ${purgedLocal} fiche(s) vide(s) sans lecteur retirée(s) pour ré-extraction.`,
-            );
-            void storage.deleteFilmsByUrlSourcesFromSupabase(emptyUrls);
+          if (!hydration.partial) {
+            const emptyUrls = storage.listEmptyFilmUrls(true);
+            if (emptyUrls.length > 0) {
+              const purgedLocal = storage.purgeEmptyFilmsLocal(true);
+              orchestrator.logSystemNotice(
+                `Nettoyage auto : ${purgedLocal} fiche(s) vide(s) sans lecteur retirée(s) pour ré-extraction.`,
+              );
+              void storage.deleteFilmsByUrlSourcesFromSupabase(emptyUrls);
+            }
           }
         } else if (hydration.error) {
           const msg = `Avertissement hydratation Supabase : ${hydration.error}`;
@@ -666,7 +670,10 @@ async function startServer(): Promise<void> {
         }
       })
       .finally(() => {
-        orchestrator.reloadSitemapFromStorage();
+        storage.checkpointWal(true);
+        const gcFn = (globalThis as { gc?: () => void }).gc;
+        if (typeof gcFn === 'function') gcFn();
+        orchestrator.reloadSitemapFromStorage(false, Boolean(process.env.RENDER));
         orchestrator.setHydrating(false);
         hydratingFromSupabase = false;
         orchestrator.startAutopilotTimer();

@@ -272,13 +272,18 @@ export class RobotOrchestrator {
     this.hydrating = val;
   }
 
-  reloadSitemapFromStorage(silent = false): number {
+  reloadSitemapFromStorage(silent = false, skipPendingRecompute = false): number {
     const summary = this.db.getDiscoveredSitemapSummary();
     this.totalDiscoveredCount = summary.totalDiscovered;
     if (summary.totalDiscovered > 0) {
       this.subSitemapsCount = summary.subSitemapsCount || 1;
       this.lastDiscoveredAt = summary.lastDiscoveredAt;
-      this.recomputePendingUpdateCount();
+      if (skipPendingRecompute) {
+        this.cachedPendingUpdateCount = summary.totalDiscovered;
+        this.cachedPendingCheckedAt = Date.now();
+      } else {
+        this.recomputePendingUpdateCount();
+      }
       if (!silent) {
         this.addLog(
           `Cache Sitemap restauré : ${this.totalDiscoveredCount} fiche(s) prête(s) pour reprise.`,
@@ -494,10 +499,11 @@ export class RobotOrchestrator {
 
   getStatusSnapshot(): RobotStatusSnapshot {
     const nowMs = Date.now();
+    const pendingCacheTtlMs = this.activeRobot === 'extractor' ? 15_000 : 60_000;
     const pendingUpdateCount =
       this.totalDiscoveredCount === 0
         ? 0
-        : !this.hydrating && nowMs - this.cachedPendingCheckedAt > 5000
+        : !this.hydrating && nowMs - this.cachedPendingCheckedAt > pendingCacheTtlMs
           ? this.recomputePendingUpdateCount()
           : this.cachedPendingUpdateCount;
     const autoCfg = this.db.getAutopilotConfig();
